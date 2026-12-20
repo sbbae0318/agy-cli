@@ -1,0 +1,587 @@
+import { Database } from "bun:sqlite";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, join, normalize } from "node:path";
+import type { GroupMode, SessionRecord, SidebarItem } from "./types.ts";
+
+export interface AnnotationInfo {
+  title: string;
+  pinned: boolean;
+  archived: boolean;
+  starred: boolean;
+  markedUnread: boolean;
+}
+
+const FOLDER_PREFIX_RE = /^([^|]{1,24})\s*\|\s*(.*)$/;
+const BRAILLE_BLANK = /\u2800/g;
+
+/**
+ * Parse simple protobuf text format (.pbtxt) files in `~/.gemini/antigravity-cli/annotations/`.
+ * Example: `title:"api-server⠀⠀ | refactor-auth" pinned:true marked_as_unread:false`
+ */
+export function parseAnnotationPbtxt(content: string): AnnotationInfo {
+  let title = "";
+  const titleMatch = content.match(/\btitle\s*:\s*"((?:[^"\\]|\\.)*)"/);
+  if (titleMatch && titleMatch[1] !== undefined) {
+    title = unescapePbtxtString(titleMatch[1]);
+  }
+  const pinned = /\bpinned\s*:\s*true\b/.test(content);
+  const archived = /\barchived\s*:\s*true\b/.test(content);
+  const starred = /\bstarred\s*:\s*true\b/.test(content);
+  const markedUnread = /\bmarked_as_unread\s*:\s*true\b/.test(content);
+  return { title, pinned, archived, starred, markedUnread };
+}
+
+function unescapePbtxtString(raw: string): string {
+  // Handle standard escapes and octal UTF-8 sequences (\353\247\210...) emitted by proto textformat
+  const bytes: number[] = [];
+  let i = 0;
+  while (i < raw.length) {
+    if (raw[i] === "\\" && i + 1 < raw.length) {
+      const next = raw[i + 1]!;
+      // Octal escape: \NNN (up to 3 octal digits)
+      if (next >= "0" && next <= "7") {
+        let oct = next;
+        let j = i + 2;
+        while (j < raw.length && oct.length < 3 && raw[j]! >= "0" && raw[j]! <= "7") {
+          oct += raw[j]!;
+          j++;
+        }
+        bytes.push(parseInt(oct, 8) & 0xff);
+        i = j;
+        continue;
+      }
+      const simpleMap: Record<string, string> = {
+        n: "\n",
+        r: "\r",
+        t: "\t",
+        '"': '"',
+        "'": "'",
+        "\\": "\\",
+      };
+      const mapped = simpleMap[next] ?? next;
+      for (const b of Buffer.from(mapped, "utf8")) bytes.push(b);
+      i += 2;
+      continue;
+    }
+    // Regular UTF-8 char
+    const cp = raw.codePointAt(i)!;
+    const ch = String.fromCodePoint(cp);
+    for (const b of Buffer.from(ch, "utf8")) bytes.push(b);
+    i += ch.length;
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+
+/**
+ * Extract absolute filesystem path from AGY `workspace_uris` JSON column.
+ * Example: `["file:///home/user/project/my-app"]`
+ */
+export function parseWorkspaceUri(raw: string | null | undefined): string {
+  if (!raw) return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (Array.isArray(parsed) && parsed.length > 0 && typeof parsed[0] === "string") {
+      return fileUriToPath(parsed[0]);
+    }
+  } catch {
+    if (trimmed.startsWith("file://")) {
+      return fileUriToPath(trimmed);
+    }
+  }
+  return "";
+}
+
+function fileUriToPath(uri: string): string {
+  if (!uri.startsWith("file://")) return uri;
+  try {
+    return decodeURIComponent(uri.slice("file://".length));
+  } catch {
+    return uri.slice("file://".length);
+  }
+}
+
+/**
+ * Normalize a directory path into a concise project folder label.
+ * Mirrors `title_prefix.py`'s `folder_label` logic (home -> "~", worktrees -> repo name).
+ */
+export function folderLabel(cwd: string, homeDir = homedir()): string {
+  if (!cwd || cwd === "-") return "~";
+  const norm = normalize(cwd.startsWith("~") ? join(homeDir, cwd.slice(1)) : cwd);
+  const normHome = normalize(homeDir);
+  if (norm === normHome) return "~";
+
+  // Claude worktrees: <repo>/.claude/worktrees/<wt>
+  const claudeWt = norm.indexOf("/.claude/worktrees/");
+  if (claudeWt !== -1) {
+    const base = basename(norm.slice(0, claudeWt));
+    if (base) return base;
+  }
+
+  // AGY workflow worktrees: .../.gemini/antigravity-cli/worktrees/<cid>/workflow-<type>-<id>-<repo>
+  if (norm.includes("/.gemini/antigravity-cli/worktrees/")) {
+    const base = basename(norm);
+    const parts = base.split("-");
+    if (parts.length >= 4 && parts[0] === "workflow") {
+      return parts.slice(3).join("-");
+    }
+    return base || "~";
+  }
+
+  return basename(norm) || "/";
+}
+
+/**
+ * Split an existing `<folder><braille> | <title>` formatted title into
+ * `{ prefixFolder, cleanTitle }` so the Command Center sidebar never duplicates the folder column.
+ */
+export function splitPrefixedTitle(rawTitle: string): {
+  prefixFolder: string;
+  cleanTitle: string;
+} {
+  const normalized = rawTitle.replace(BRAILLE_BLANK, " ").trim();
+  if (!normalized) return { prefixFolder: "", cleanTitle: "" };
+
+  const match = normalized.match(FOLDER_PREFIX_RE);
+  if (match && match[1] && match[2] !== undefined) {
+    const candidateFolder = match[1].trim();
+    const rest = match[2].trim();
+    // Avoid falsely splitting titles like "A | B" if left side has multiple spaces / long sentence
+    if (
+      candidateFolder.length > 0 &&
+      candidateFolder.length <= 20 &&
+      !candidateFolder.includes("  ") &&
+      !/\s/.test(candidateFolder) &&
+      rest.length > 0
+    ) {
+      return { prefixFolder: candidateFolder, cleanTitle: rest };
+    }
+  }
+  return { prefixFolder: "", cleanTitle: normalized.replace(/\s+/g, " ") };
+}
+
+/**
+ * Parse AGY SQLite timestamp like `2026-12-20 07:34:34.090225519+00:00` into epoch ms.
+ */
+export function parseAgyTimestampMs(raw: string | null | undefined): number {
+  if (!raw || raw.startsWith("0001-01-01")) return 0;
+  // Trim nanoseconds to milliseconds so JS Date.parse handles it reliably
+  const iso = raw
+    .trim()
+    .replace(" ", "T")
+    .replace(/(\.\d{3})\d+/, "$1");
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+export function formatRelativeAge(timestampMs: number, nowMs = Date.now()): string {
+  if (!timestampMs || timestampMs <= 0) return "--";
+  const sec = Math.max(0, Math.floor((nowMs - timestampMs) / 1000));
+  if (sec < 60) return "now";
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m`;
+  const hr = Math.floor(min / 60);
+  if (hr < 48) return `${hr}h`;
+  const day = Math.floor(hr / 24);
+  if (day < 100) return `${day}d`;
+  const months = Math.floor(day / 30);
+  if (months < 12) return `${months}M`;
+  return `${Math.floor(day / 365)}y`;
+}
+
+function loadAnnotationsDir(annotationsDir: string): Map<string, AnnotationInfo> {
+  const result = new Map<string, AnnotationInfo>();
+  if (!existsSync(annotationsDir)) return result;
+  try {
+    for (const entry of readdirSync(annotationsDir)) {
+      if (!entry.endsWith(".pbtxt")) continue;
+      const cid = entry.slice(0, -".pbtxt".length);
+      try {
+        const content = readFileSync(join(annotationsDir, entry), "utf8");
+        result.set(cid, parseAnnotationPbtxt(content));
+      } catch {
+        // Ignore unreadable annotation file
+      }
+    }
+  } catch {
+    // Ignore directory read error
+  }
+  return result;
+}
+
+function loadHistoryWorkspaces(historyPath: string): {
+  interactiveIds: Set<string>;
+  workspaceByCid: Map<string, string>;
+} {
+  const interactiveIds = new Set<string>();
+  const workspaceByCid = new Map<string, string>();
+  if (!existsSync(historyPath)) return { interactiveIds, workspaceByCid };
+  try {
+    const raw = readFileSync(historyPath, "utf8");
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const obj = JSON.parse(line) as { conversationId?: string; workspace?: string };
+        if (obj.conversationId) {
+          interactiveIds.add(obj.conversationId);
+          if (obj.workspace) {
+            workspaceByCid.set(obj.conversationId, obj.workspace);
+          }
+        }
+      } catch {
+        // Skip malformed line
+      }
+    }
+  } catch {
+    // Ignore file read error
+  }
+  return { interactiveIds, workspaceByCid };
+}
+
+function loadCwdMap(cwdMapPath: string): Map<string, string> {
+  const result = new Map<string, string>();
+  if (!existsSync(cwdMapPath)) return result;
+  try {
+    const data = JSON.parse(readFileSync(cwdMapPath, "utf8")) as Record<string, unknown>;
+    if (data && typeof data === "object") {
+      for (const [k, v] of Object.entries(data)) {
+        if (typeof v === "string" && v.trim()) {
+          result.set(k, v.trim());
+        }
+      }
+    }
+  } catch {
+    // Ignore parse error
+  }
+  return result;
+}
+
+/**
+ * Try resolving a known folder label (like "api-server" or "web-app") back to a real
+ * workspace path when `workspace_uris`, `history.jsonl`, and `cwd-map.json` have no path.
+ */
+function inferCwdFromFolderHint(
+  folderHint: string,
+  knownPaths: Map<string, string>,
+  homeDir = homedir()
+): string {
+  if (!folderHint) return "";
+  if (folderHint === "~") return homeDir;
+  const exact = knownPaths.get(folderHint);
+  if (exact) return exact;
+  const candidate = join(homeDir, "project", folderHint);
+  if (existsSync(candidate)) return candidate;
+  return "";
+}
+
+export interface LoadCatalogOptions {
+  agyDataDir?: string;
+  cwdMapPath?: string;
+  includeArchived?: boolean;
+  includeSubagents?: boolean;
+  homeDir?: string;
+}
+
+export function defaultAgyDataDir(homeDir = homedir()): string {
+  return join(homeDir, ".gemini", "antigravity-cli");
+}
+
+export function defaultCwdMapPath(homeDir = homedir()): string {
+  return join(homeDir, ".cache", "agy-statusline", "cwd-map.json");
+}
+
+/**
+ * Load AGY conversation catalog from local disk (`conversation_summaries.db`,
+ * `annotations/*.pbtxt`, `history.jsonl`, and `~/.cache/agy-statusline/cwd-map.json`).
+ * Works completely standalone outside of any running AGY shell.
+ */
+export function loadSessionCatalog(opts: LoadCatalogOptions = {}): SessionRecord[] {
+  const homeDir = opts.homeDir ?? homedir();
+  const agyDataDir = opts.agyDataDir ?? defaultAgyDataDir(homeDir);
+  const cwdMapPath = opts.cwdMapPath ?? defaultCwdMapPath(homeDir);
+  const dbPath = join(agyDataDir, "conversation_summaries.db");
+
+  const annotations = loadAnnotationsDir(join(agyDataDir, "annotations"));
+  const { interactiveIds, workspaceByCid } = loadHistoryWorkspaces(
+    join(agyDataDir, "history.jsonl")
+  );
+  const cwdMap = loadCwdMap(cwdMapPath);
+
+  // Build lookup of known folderLabel -> real path from settings.json + history + cwdMap
+  const knownFolderPaths = new Map<string, string>();
+  const registerKnownPath = (p: string) => {
+    if (!p) return;
+    const lbl = folderLabel(p, homeDir);
+    if (lbl && !knownFolderPaths.has(lbl)) {
+      knownFolderPaths.set(lbl, p);
+    }
+  };
+  for (const p of workspaceByCid.values()) registerKnownPath(p);
+  for (const p of cwdMap.values()) registerKnownPath(p);
+
+  const settingsPath = join(agyDataDir, "settings.json");
+  if (existsSync(settingsPath)) {
+    try {
+      const settings = JSON.parse(readFileSync(settingsPath, "utf8")) as {
+        trustedWorkspaces?: string[];
+      };
+      for (const ws of settings.trustedWorkspaces ?? []) {
+        registerKnownPath(ws);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  interface DbRow {
+    conversation_id: string;
+    title: string | null;
+    preview: string | null;
+    step_count: number | null;
+    last_modified_time: string | null;
+    workspace_uris: string | null;
+    status: string | null;
+    parent_conversation_id: string | null;
+    nesting_depth: number | null;
+    not_fully_idle: number | null;
+  }
+
+  const rows: DbRow[] = [];
+  if (existsSync(dbPath)) {
+    let db: Database | null = null;
+    try {
+      db = new Database(dbPath, { readonly: true });
+      const query = db.query<DbRow, []>(`
+        SELECT
+          conversation_id,
+          title,
+          preview,
+          step_count,
+          last_modified_time,
+          workspace_uris,
+          status,
+          parent_conversation_id,
+          nesting_depth,
+          not_fully_idle
+        FROM conversation_summaries
+        ORDER BY last_modified_time DESC
+      `);
+      for (const row of query.all()) {
+        rows.push(row);
+      }
+    } catch {
+      // Fallback gracefully if DB is temporarily busy
+    } finally {
+      try {
+        db?.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // First pass: register all workspace_uris into knownFolderPaths
+  for (const r of rows) {
+    const uriPath = parseWorkspaceUri(r.workspace_uris);
+    if (uriPath && !uriPath.includes("/.gemini/antigravity-cli/worktrees/")) {
+      registerKnownPath(uriPath);
+    }
+  }
+
+  const records: SessionRecord[] = [];
+  for (const row of rows) {
+    const id = row.conversation_id;
+    if (!id) continue;
+
+    const ann = annotations.get(id);
+    const hasParent = Boolean(row.parent_conversation_id && row.parent_conversation_id.trim());
+    const depth = row.nesting_depth ?? 0;
+    const uriPath = parseWorkspaceUri(row.workspace_uris);
+    const isWorktreeSubagent = uriPath.includes("/.gemini/antigravity-cli/worktrees/");
+
+    const rawTitleCandidate =
+      (ann?.title && ann.title.trim()) ||
+      (row.title && row.title.trim()) ||
+      "";
+    const preview = (row.preview ?? "").replace(/\s+/g, " ").trim();
+
+    // Interactive top-level conversations have no parent, depth 0, not workflow worktrees,
+    // and either have an annotation, appeared in history.jsonl, or have a non-empty title.
+    const isInteractive =
+      !hasParent &&
+      depth === 0 &&
+      !isWorktreeSubagent &&
+      (Boolean(ann) || interactiveIds.has(id) || Boolean(rawTitleCandidate));
+
+    if (!opts.includeSubagents && !isInteractive) continue;
+    if (!opts.includeArchived && ann?.archived) continue;
+
+    const { prefixFolder, cleanTitle } = splitPrefixedTitle(rawTitleCandidate);
+
+    // Resolve CWD priority:
+    // 1. explicit non-worktree workspace_uri
+    // 2. cwd-map.json recorded by hook
+    // 3. specific history.jsonl workspace (non-home), OR inferred path from prefixFolder if history only had homeDir
+    // 4. fallback to history.jsonl workspace (even if homeDir) or inferred hint or worktree uri
+    const histWs = workspaceByCid.get(id) ?? "";
+    const hintPath = inferCwdFromFolderHint(prefixFolder, knownFolderPaths, homeDir);
+    const normHome = normalize(homeDir);
+    const histIsGenericHome = Boolean(histWs) && normalize(histWs) === normHome && Boolean(prefixFolder) && prefixFolder !== "~";
+    let cwd =
+      (uriPath && !isWorktreeSubagent ? uriPath : "") ||
+      cwdMap.get(id) ||
+      (!histIsGenericHome ? histWs : "") ||
+      hintPath ||
+      histWs ||
+      uriPath ||
+      "";
+
+    const folder =
+      prefixFolder ||
+      (cwd ? folderLabel(cwd, homeDir) : "~");
+
+    const displayTitle = cleanTitle || preview || id.slice(0, 8);
+    const updatedAtMs = parseAgyTimestampMs(row.last_modified_time);
+
+    // Skip completely empty ghost rows (step_count=0 and timestamp=0 and no title)
+    if (!opts.includeSubagents && (row.step_count ?? 0) === 0 && updatedAtMs === 0 && !rawTitleCandidate) {
+      continue;
+    }
+
+    records.push({
+      id,
+      rawTitle: rawTitleCandidate,
+      title: displayTitle,
+      preview,
+      cwd,
+      folder,
+      updatedAtMs,
+      stepCount: row.step_count ?? 0,
+      pinned: ann?.pinned ?? false,
+      archived: ann?.archived ?? false,
+      starred: ann?.starred ?? false,
+      markedUnread: ann?.markedUnread ?? false,
+      dbStatus: row.status ?? "",
+      notFullyIdle: Boolean(row.not_fully_idle),
+      isInteractive,
+    });
+  }
+
+  // Sort: Pinned first, then most recently updated descending
+  records.sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    return b.updatedAtMs - a.updatedAtMs;
+  });
+
+  return records;
+}
+
+/**
+ * Filter sessions by free-text query matching folder, title, preview, or ID.
+ */
+export function filterSessions(
+  sessions: SessionRecord[],
+  query: string
+): SessionRecord[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return sessions;
+  const terms = q.split(/\s+/).filter(Boolean);
+  return sessions.filter((s) => {
+    const hay = `${s.folder} ${s.title} ${s.cwd} ${s.id} ${s.preview}`.toLowerCase();
+    return terms.every((t) => hay.includes(t));
+  });
+}
+
+/**
+ * Build flat or project-grouped sidebar item list.
+ */
+export function buildSidebarItems(
+  sessions: SessionRecord[],
+  groupMode: GroupMode,
+  collapsedGroups: Set<string>
+): SidebarItem[] {
+  if (groupMode === "flat") {
+    return sessions.map((session) => ({ kind: "session", session }));
+  }
+
+  // Group by folder preserving recency order of the most recent session in each folder
+  const groups = new Map<string, SessionRecord[]>();
+  for (const s of sessions) {
+    const key = s.folder || "~";
+    let list = groups.get(key);
+    if (!list) {
+      list = [];
+      groups.set(key, list);
+    }
+    list.push(s);
+  }
+
+  const items: SidebarItem[] = [];
+  for (const [groupName, list] of groups.entries()) {
+    const collapsed = collapsedGroups.has(groupName);
+    items.push({
+      kind: "group-header",
+      groupName,
+      groupCount: list.length,
+      collapsed,
+    });
+    if (!collapsed) {
+      for (const session of list) {
+        items.push({ kind: "session", session });
+      }
+    }
+  }
+  return items;
+}
+
+/**
+ * Collect distinct workspace directories from trustedWorkspaces + recent sessions
+ * for the "New Session (`n`)" directory picker.
+ */
+export function collectKnownWorkspaces(
+  sessions: SessionRecord[],
+  agyDataDir = defaultAgyDataDir(),
+  homeDir = homedir()
+): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  const add = (dir: string) => {
+    if (!dir) return;
+    const norm = normalize(dir);
+    if (seen.has(norm)) return;
+    if (!existsSync(norm)) return;
+    seen.add(norm);
+    result.push(norm);
+  };
+
+  // Current directory first
+  add(process.cwd());
+
+  // Recent session directories
+  for (const s of sessions) {
+    if (s.cwd && !s.cwd.includes("/.gemini/antigravity-cli/worktrees/")) {
+      add(s.cwd);
+    }
+  }
+
+  // Trusted workspaces from AGY settings.json
+  const settingsPath = join(agyDataDir, "settings.json");
+  if (existsSync(settingsPath)) {
+    try {
+      const settings = JSON.parse(readFileSync(settingsPath, "utf8")) as {
+        trustedWorkspaces?: string[];
+      };
+      for (const ws of settings.trustedWorkspaces ?? []) {
+        add(ws);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  // Home directory fallback
+  add(homeDir);
+  return result;
+}

@@ -1,0 +1,60 @@
+import { describe, expect, test } from "bun:test";
+import { parseInputChunk, translateSgrMouse } from "../src/input.ts";
+
+describe("input parser", () => {
+  test("parses Alt+Arrow variants into global navigation actions", () => {
+    expect(parseInputChunk("\x1b[1;3D")).toEqual([
+      { kind: "global", action: "nav-left", raw: "\x1b[1;3D" },
+    ]);
+    expect(parseInputChunk("\x1b[1;3C")).toEqual([
+      { kind: "global", action: "nav-right", raw: "\x1b[1;3C" },
+    ]);
+    expect(parseInputChunk("\x1b\x1b[A")).toEqual([
+      { kind: "global", action: "quick-prev", raw: "\x1b\x1b[A" },
+    ]);
+    expect(parseInputChunk("\x1b\x1b[B")).toEqual([
+      { kind: "global", action: "quick-next", raw: "\x1b\x1b[B" },
+    ]);
+    expect(parseInputChunk("\x1c")).toEqual([
+      { kind: "global", action: "toggle-sidebar", raw: "\x1c" },
+    ]);
+    expect(parseInputChunk("\x07")).toEqual([
+      { kind: "global", action: "toggle-focus", raw: "\x07" },
+    ]);
+  });
+
+  test("preserves Korean UTF-8 and agy special sequences like Shift+Tab", () => {
+    const events = parseInputChunk("한글\x1b[Z");
+    expect(events).toEqual([
+      { kind: "raw", raw: "한" },
+      { kind: "raw", raw: "글" },
+      { kind: "raw", raw: "\x1b[Z" },
+    ]);
+  });
+
+  test("parses bracketed paste cleanly", () => {
+    const evs = parseInputChunk("\x1b[200~hello\nworld\x1b[201~");
+    expect(evs).toEqual([
+      {
+        kind: "paste",
+        text: "hello\nworld",
+        raw: "\x1b[200~hello\nworld\x1b[201~",
+      },
+    ]);
+  });
+
+  test("parses and translates SGR mouse events", () => {
+    const evs = parseInputChunk("\x1b[<0;55;12M");
+    expect(evs).toEqual([
+      {
+        kind: "mouse",
+        button: 0,
+        x: 55,
+        y: 12,
+        release: false,
+        raw: "\x1b[<0;55;12M",
+      },
+    ]);
+    expect(translateSgrMouse(0, 55, 12, false, 47, 0)).toBe("\x1b[<0;8;12M");
+  });
+});

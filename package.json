@@ -1,0 +1,24 @@
+{
+  "name": "agy-cli",
+  "version": "0.1.0",
+  "description": "PTY-embedded Command Center TUI for switching and managing Google Antigravity CLI (agy) sessions without tmux",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "agy-cc": "./bin/agy-cc"
+  },
+  "scripts": {
+    "start": "bun run src/main.ts",
+    "test": "bun test",
+    "typecheck": "bun check"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "peerDependencies": {
+    "typescript": "^7"
+  },
+  "dependencies": {
+    "@xterm/headless": "^6.0.0"
+  }
+}
