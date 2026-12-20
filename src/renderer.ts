@@ -1,6 +1,6 @@
 import type { IBufferCell } from "@xterm/headless";
 import type { PtySession } from "./pty-session.ts";
-import { formatRelativeAge } from "./store.ts";
+import { formatLocalTimestamp, formatRelativeAge } from "./store.ts";
 import type {
   FocusTarget,
   GroupMode,
@@ -97,8 +97,8 @@ export function computeLayout(
     };
   }
 
-  // Split mode
-  const maxSidebar = Math.max(28, Math.floor(safeCols * 0.48));
+  // Split mode — allow generous sidebar width up to 75% while keeping >= 22 cols for right PTY
+  const maxSidebar = Math.max(28, Math.min(safeCols - 22, Math.floor(safeCols * 0.75)));
   const sidebarCols = Math.max(28, Math.min(preferredSidebarWidth, maxSidebar));
   const dividerCol = sidebarCols;
   const ptyX = sidebarCols + 1;
@@ -131,6 +131,7 @@ export interface RenderState {
   filterQuery: string;
   showAll: boolean;
   skipPermissions: boolean;
+  draggingDivider: boolean;
   statusMessage: string;
   spinnerFrame: number;
   /** New session workspace picker overlay */
@@ -141,22 +142,35 @@ export interface RenderState {
 
 const SPINNER = ["◐", "◓", "◑", "◒"];
 
+export function hasUnreadReply(
+  session: SessionRecord,
+  isFocusedPty: boolean
+): boolean {
+  if (isFocusedPty) return false;
+  if (session.markedUnread) return true;
+  if (session.lastReplyAtMs <= 0) return false;
+  if (session.lastReadAtMs <= 0) return false;
+  return session.lastReplyAtMs > session.lastReadAtMs + 3000;
+}
+
 export function effectiveSessionState(
   session: SessionRecord,
-  pty: PtySession | undefined
+  pty: PtySession | undefined,
+  isFocusedPty = false
 ): { state: PtyRunState; unread: boolean } {
+  const unreadReply = hasUnreadReply(session, isFocusedPty);
   if (pty) {
     let st = pty.runState;
     // Upgrade idle -> working if AGY DB actively says running
     if (st === "idle" && session.dbStatus === "CASCADE_RUN_STATUS_RUNNING") {
       st = "working";
     }
-    return { state: st, unread: pty.unread || session.markedUnread };
+    return { state: st, unread: pty.unread || unreadReply };
   }
   if (session.dbStatus === "CASCADE_RUN_STATUS_RUNNING") {
-    return { state: "working", unread: session.markedUnread };
+    return { state: "working", unread: unreadReply };
   }
-  return { state: "detached", unread: session.markedUnread };
+  return { state: "detached", unread: unreadReply };
 }
 
 function renderStatusGlyph(
@@ -326,32 +340,38 @@ function buildSidebarLines(state: RenderState): string[] {
   );
 
   // Row 1: Filter bar or column header
+  const folderColW = w >= 50 ? 14 : w >= 42 ? 11 : w >= 34 ? 9 : 8;
+  // Right metadata: " " + glyph(1) + " " + REP(3) + " " + RD(3) = 10 cells
+  const rightMetaW = 10;
+
   if (focus === "filter" || state.filterQuery) {
     const prefix = focus === "filter" ? " / " : " filter: ";
     const content = padRightDisplay(`${prefix}${state.filterQuery}`, w);
     const barColor = focus === "filter" ? `${BG_SEL_FOCUS}${FG_WHITE}` : `${BG_HEADER}${FG_CYAN}`;
     lines.push(`${barColor}${content}${RST}`);
   } else if (groupMode === "flat") {
-    const folderColW = w >= 42 ? 14 : w >= 34 ? 11 : 9;
-    const ageColW = 5; // "● now"
-    const titleColW = Math.max(6, w - 2 - folderColW - 3 - ageColW - 1);
+    const titleColW = Math.max(4, w - 2 - folderColW - 3 - rightMetaW);
     const hdr =
       "  " +
       padRightDisplay("PROJECT", folderColW) +
       " | " +
       padRightDisplay("SESSION", titleColW) +
+      "   " +
+      padLeftDisplay("REP", 3) +
       " " +
-      padLeftDisplay("ST", ageColW);
+      padLeftDisplay("RD", 3);
     lines.push(`${FG_DIM}${padRightDisplay(hdr, w)}${RST}`);
   } else {
-    const hdr = `  PROJECTS (${items.filter((i) => i.kind === "session").length} sessions)`;
-    lines.push(`${FG_DIM}${padRightDisplay(hdr, w)}${RST}`);
+    const sessCount = items.filter((i) => i.kind === "session").length;
+    const leftHdr = `  PROJECTS (${sessCount})`;
+    const rightHdr = `   ${padLeftDisplay("REP", 3)} ${padLeftDisplay("RD", 3)}`;
+    const leftW = Math.max(4, w - rightMetaW);
+    lines.push(`${FG_DIM}${padRightDisplay(leftHdr, leftW)}${rightHdr}${RST}`);
   }
 
   // Body rows
   const bodyRows = totalRows - 2;
   const nowMs = Date.now();
-  const folderColW = w >= 42 ? 14 : w >= 34 ? 11 : 9;
 
   for (let rowIdx = 0; rowIdx < bodyRows; rowIdx++) {
     const idx = scrollTop + rowIdx;
@@ -374,24 +394,36 @@ function buildSidebarLines(state: RenderState): string[] {
 
     const session = item.session!;
     const pty = state.livePtys.get(session.id);
-    const { state: effState, unread } = effectiveSessionState(session, pty);
-    const glyph = renderStatusGlyph(effState, unread, state.spinnerFrame);
     const isActive = state.activeSessionId === session.id;
-    const age = formatRelativeAge(
-      pty ? Math.max(session.updatedAtMs, pty.lastOutputAtMs) : session.updatedAtMs,
-      nowMs
+    const isFocusedPty = isActive && focus === "pty";
+    const { state: effState, unread } = effectiveSessionState(
+      session,
+      pty,
+      isFocusedPty
     );
-    const ageStr = padLeftDisplay(age, 3);
-    const marker = isActive ? "*" : " ";
-    const markerAnsi = isActive ? `${BOLD}${FG_CYAN}*${RST}` : " ";
+    const glyph = renderStatusGlyph(effState, unread, state.spinnerFrame);
 
+    // Reply time comes strictly from actual conversation replies (NEVER bumped by viewing!)
+    const repAge = formatRelativeAge(session.lastReplyAtMs, nowMs);
+    const rdAge = formatRelativeAge(session.lastReadAtMs, nowMs);
+    const repStr = padLeftDisplay(repAge, 3);
+    const rdStr = padLeftDisplay(rdAge, 3);
+
+    const markerAnsi = isActive ? `${BOLD}${FG_CYAN}*${RST}` : " ";
     const displayTitle =
       session.isNewTemp && pty?.liveTitle ? pty.liveTitle : session.title;
 
+    const repColor =
+      effState === "working"
+        ? FG_YELLOW
+        : unread
+          ? `${BOLD}${FG_CYAN}`
+          : FG_MUTED;
+    const rdColor = isActive && rdAge === "now" ? FG_GREEN : FG_DIM;
+
     if (groupMode === "flat") {
-      // Exact aligned layout: `* <folder> | <title> <glyph><age>`
-      // Width accounting: marker(1) + space(1) + folder(folderColW) + " | "(3) + title(titleW) + " "(1) + glyph(1) + " "(1) + age(3) = w
-      const rightMetaW = 6; // " " + glyph(1) + " " + age(3)
+      // Exact aligned layout: `* <folder> | <title> <glyph> <REP> <RD>`
+      // Width: 2 + folderColW + 3 + titleW + 10 = w
       const titleW = Math.max(4, w - 2 - folderColW - 3 - rightMetaW);
       const folderStr = padRightDisplay(session.folder, folderColW, ".");
       const titleStr = padRightDisplay(displayTitle, titleW);
@@ -399,21 +431,18 @@ function buildSidebarLines(state: RenderState): string[] {
       const folderColor = isActive ? `${BOLD}${FG_CYAN}` : isSel ? FG_WHITE : FG_MUTED;
       const titleColor = isActive || isSel ? `${BOLD}${FG_WHITE}` : FG_TEXT;
       const sepColor = FG_DIM;
-      const ageColor = effState === "working" ? FG_YELLOW : FG_DIM;
 
-      // Re-apply selBg after inner resets so selection bar stays solid edge-to-edge
       lines.push(
-        `${selBg}${markerAnsi}${selBg} ${folderColor}${folderStr}${sepColor} | ${titleColor}${titleStr} ${glyph.ansi}${selBg} ${ageColor}${ageStr}${RST}`
+        `${selBg}${markerAnsi}${selBg} ${folderColor}${folderStr}${sepColor} | ${titleColor}${titleStr} ${glyph.ansi}${selBg} ${repColor}${repStr}${RST}${selBg} ${rdColor}${rdStr}${RST}`
       );
     } else {
-      // Grouped indented row: ` * <title> <glyph> <age>`
-      const rightMetaW = 6;
+      // Grouped indented row: ` * <title> <glyph> <REP> <RD>`
+      // Width: 3 + titleW + 10 = w
       const titleW = Math.max(4, w - 3 - rightMetaW);
       const titleStr = padRightDisplay(displayTitle, titleW);
       const titleColor = isActive || isSel ? `${BOLD}${FG_WHITE}` : FG_TEXT;
-      const ageColor = effState === "working" ? FG_YELLOW : FG_DIM;
       lines.push(
-        `${selBg} ${markerAnsi}${selBg} ${titleColor}${titleStr} ${glyph.ansi}${selBg} ${ageColor}${ageStr}${RST}`
+        `${selBg} ${markerAnsi}${selBg} ${titleColor}${titleStr} ${glyph.ansi}${selBg} ${repColor}${repStr}${RST}${selBg} ${rdColor}${rdStr}${RST}`
       );
     }
   }
@@ -440,6 +469,12 @@ function buildRightWelcomeLines(state: RenderState): string[] {
     card.push(`${FG_MUTED}Project : ${FG_CYAN}${truncateDisplay(sel.folder, w - 16)}${RST}`);
     card.push(`${FG_MUTED}Title   : ${BOLD}${FG_WHITE}${truncateDisplay(sel.title, w - 16)}${RST}`);
     card.push(`${FG_MUTED}Path    : ${FG_TEXT}${truncateDisplay(sel.cwd || "(unknown)", w - 16)}${RST}`);
+    card.push(
+      `${FG_MUTED}Reply   : ${FG_CYAN}${formatLocalTimestamp(sel.lastReplyAtMs)} (${formatRelativeAge(sel.lastReplyAtMs)})${RST}`
+    );
+    card.push(
+      `${FG_MUTED}Read    : ${FG_TEXT}${formatLocalTimestamp(sel.lastReadAtMs)} (${formatRelativeAge(sel.lastReadAtMs)})${RST}`
+    );
     card.push(`${FG_MUTED}ID      : ${FG_DIM}${sel.id}${RST}`);
     if (sel.preview && sel.preview !== sel.title) {
       card.push(`${FG_MUTED}Preview : ${FG_DIM}${truncateDisplay(sel.preview, w - 16)}${RST}`);
@@ -450,6 +485,7 @@ function buildRightWelcomeLines(state: RenderState): string[] {
   card.push(`${FG_GREEN}Enter${RST} / ${FG_GREEN}→${RST}   Attach & stream live agy session`);
   card.push(`${FG_CYAN}Alt+← / Alt+→${RST}  Switch focus between Sidebar ↔ AGY PTY`);
   card.push(`${FG_CYAN}Alt+↑ / Alt+↓${RST}  Quick-switch prev/next session from anywhere`);
+  card.push(`${FG_CYAN}Alt+- / Alt+=${RST}  Resize sidebar (or drag │ divider with mouse)`);
   card.push(`${FG_CYAN}Ctrl+\\${RST}         Toggle Sidebar (Split ↔ Fullscreen PTY)`);
   card.push(`${FG_CYAN}g${RST} / ${FG_CYAN}/${RST} / ${FG_CYAN}n${RST}       Group by folder / Filter / New session`);
 
@@ -528,13 +564,13 @@ function buildFooterLine(state: RenderState): string {
       activePty && activePty.scrollOffset > 0
         ? ` [SCROLL +${activePty.scrollOffset} | Shift+PgDn/End]`
         : "";
-    left = ` Alt+← Sidebar | Alt+↑↓ Switch | Ctrl+\\ Toggle | Shift+PgUp Scroll${scrollTag}`;
+    left = ` Alt+← Sidebar | Alt+↑↓ Switch | Alt+-/= Resize | Ctrl+\\ Toggle${scrollTag}`;
   } else if (focus === "filter") {
     left = " Type to filter sessions | Enter Confirm | Esc Clear";
   } else if (focus === "new-session") {
     left = " ↑↓ Workspace | Enter Launch new agy | Esc Cancel";
   } else {
-    left = " ↑↓ Move | Enter/→ Open | / Filter | g Group | n New | x Stop PTY | r Refresh | q Quit";
+    left = " ↑↓ Move | Enter/→ Open | / Filter | g Group | [/]= Resize | n New | x Stop | q Quit";
   }
 
   const activeRec = state.items.find((i) => i.session?.id === state.activeSessionId)?.session;
@@ -565,8 +601,9 @@ export class ScreenRenderer {
     const lines: string[] = [];
 
     const sidebarLines = layout.sidebarCols > 0 ? buildSidebarLines(state) : [];
-    const dividerChar =
-      focus === "sidebar" || focus === "filter"
+    const dividerChar = state.draggingDivider
+      ? `${BOLD}${FG_YELLOW}┃${RST}`
+      : focus === "sidebar" || focus === "filter"
         ? `${FG_CYAN}│${RST}`
         : `${FG_DIM}│${RST}`;
 

@@ -75,18 +75,23 @@ describe("PtySession + VT100 renderer integration", () => {
   });
 
   test("computeLayout switches smoothly across split, list-only, pty-only, and narrow terminals", () => {
-    const split = computeLayout(140, 40, "split", 46);
+    const split = computeLayout(140, 40, "split", 52);
     expect(split.mode).toBe("split");
-    expect(split.sidebarCols).toBe(46);
-    expect(split.ptyX).toBe(47);
-    expect(split.ptyCols).toBe(93);
+    expect(split.sidebarCols).toBe(52);
+    expect(split.ptyX).toBe(53);
+    expect(split.ptyCols).toBe(87);
     expect(split.ptyRows).toBe(39);
 
-    const narrow = computeLayout(60, 24, "split", 46);
+    // Resized wide sidebar allowed up to 75% while keeping right PTY >= 22 cols
+    const wide = computeLayout(140, 40, "split", 96);
+    expect(wide.sidebarCols).toBe(96);
+    expect(wide.ptyCols).toBe(43);
+
+    const narrow = computeLayout(60, 24, "split", 52);
     expect(narrow.mode).toBe("list-only");
     expect(narrow.sidebarCols).toBe(60);
 
-    const full = computeLayout(140, 40, "pty-only", 46);
+    const full = computeLayout(140, 40, "pty-only", 52);
     expect(full.mode).toBe("pty-only");
     expect(full.ptyX).toBe(0);
     expect(full.ptyCols).toBe(140);

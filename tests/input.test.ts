@@ -21,6 +21,18 @@ describe("input parser", () => {
     expect(parseInputChunk("\x07")).toEqual([
       { kind: "global", action: "toggle-focus", raw: "\x07" },
     ]);
+    expect(parseInputChunk("\x1b-")).toEqual([
+      { kind: "global", action: "resize-shrink", raw: "\x1b-" },
+    ]);
+    expect(parseInputChunk("\x1b=")).toEqual([
+      { kind: "global", action: "resize-grow", raw: "\x1b=" },
+    ]);
+    expect(parseInputChunk("\x1b[1;4D")).toEqual([
+      { kind: "global", action: "resize-shrink", raw: "\x1b[1;4D" },
+    ]);
+    expect(parseInputChunk("\x1b[1;4C")).toEqual([
+      { kind: "global", action: "resize-grow", raw: "\x1b[1;4C" },
+    ]);
   });
 
   test("preserves Korean UTF-8 and agy special sequences like Shift+Tab", () => {

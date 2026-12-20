@@ -6,34 +6,36 @@ A **PTY-embedded Command Center TUI** for Google Antigravity CLI (`agy`) — bro
 
 **Split Mode (Flat aligned sidebar + live `agy` PTY):**
 ```text
-◇ AGY CC [FLT]                             ●2 │
-  PROJECT        | SESSION                  ST│       ▄▀▀▄        Antigravity CLI
-* api-server     | Auth Refactor         ● now│      ▀▀▀▀▀▀       Gemini · ~/project/api-server
-  web-app        | 인프라 마이그레이션   ◐  2m│     ▀▀▀▀▀▀▀▀
-  data-pipeline  | Batch Optimizer       ★ 18m│
-  ~              | Daily Ops             ·  3h│  > ...
-                                              │
- Alt+← Sidebar | Alt+↑↓ Switch | Ctrl+\ Toggle | Shift+PgUp Scroll             api-server · Auth Refactor
+◇ AGY CC [FLT]                                   ●2 │
+  PROJECT        | SESSION                   REP  RD│       ▄▀▀▄        Antigravity CLI
+* api-server     | Auth Refactor           ●  3m now│      ▀▀▀▀▀▀       Gemini · ~/project/api-server
+  web-app        | 인프라 마이그레이션     ◐ now 11m│     ▀▀▀▀▀▀▀▀
+  data-pipeline  | Batch Optimizer         •  6m  2h│
+  ~              | Daily Ops               ·  3h  3h│  > ...
+                                                    │
+ Alt+← Sidebar | Alt+↑↓ Switch | Alt+-/= Resize | Ctrl+\ Toggle             api-server · Auth Refactor
 ```
 
 **Grouped Mode (`g`):**
 ```text
-◆ AGY CC [GRP]                             ●2 │
-  PROJECTS (6 sessions)                       │
- ▾ api-server (2)                             │
-  * Auth Refactor                        ● now│
-    Rate Limiter                         ·  2h│
- ▾ web-app (1)                                │
-    인프라 마이그레이션                  ◐  2m│
+◆ AGY CC [GRP]                                   ●2 │
+  PROJECTS (6)                               REP  RD│
+ ▾ api-server (2)                                   │
+  * Auth Refactor                          ●  3m now│
+    Rate Limiter                           ·  2h  2h│
+ ▾ web-app (1)                                      │
+    인프라 마이그레이션                    ◐ now 11m│
 ```
 
 ## Features
 
 - **Zero `tmux` dependency**: Embeds real `agy` CLI processes directly using native `Bun.Terminal` PTYs and `@xterm/headless` (24-bit TrueColor, full Korean/CJK wide-character width handling, 2,000-line scrollback, and Synchronized Output tear-free rendering).
 - **Instant background switching**: Opened `agy` sessions stay alive in a background PTY pool so switching back via `Enter`, `Alt+↑`/`Alt+↓`, or mouse click is instantaneous.
-- **Pixel-aligned sidebar**:
-  - Flat aligned view (`* <project> | <title> <status> <age>`) with exact display-width padding across ASCII, Korean/CJK, and Braille-prefixed titles (no `steps` clutter, no `[CURRENT]` alignment shift, and no duplicate folder prefixes).
+- **Pixel-aligned, resizable sidebar**:
+  - Flat aligned view (`* <project> | <title> <status> <REP> <RD>`) with exact display-width padding across ASCII, Korean/CJK, and Braille-prefixed titles (no `steps` clutter, no `[CURRENT]` alignment shift, and no duplicate folder prefixes).
   - Collapsible project-grouped view (`g`).
+  - **Separate Reply (`REP`) and Read (`RD`) timers**: `REP` tracks the session's actual last agent reply (`transcript.jsonl` `PLANNER_RESPONSE`), while `RD` tracks when you last viewed/checked the session (`annotations/*.pbtxt` `last_user_view_time` + `~/.cache/agy-cc/state.json`). Viewing a session only updates `RD` and never resets `REP` or scrambles sort order; unread replies (`REP` newer than `RD`) are highlighted automatically.
+  - **Live sidebar resizing**: Drag the `│` vertical divider with the mouse, or resize from anywhere with `Alt+-` / `Alt+=` (`Shift+Alt+←/→`, `Ctrl+Alt+←/→`), or `[` / `]` / `=` in the sidebar — persisted automatically in `~/.cache/agy-cc/state.json`.
 - **Live session status indicators**:
   - `!` (red): Needs you / blocked (via OSC 7501)
   - `◐` (yellow spinner): Working / running
@@ -94,7 +96,7 @@ Set persistent defaults in `~/.config/agy-cc/config.json` (or override via `--co
   "dangerouslySkipPermissions": true,
   "agyArgs": [],
   "groupMode": "flat",
-  "sidebarWidth": 46
+  "sidebarWidth": 52
 }
 ```
 
@@ -108,6 +110,7 @@ When `dangerouslySkipPermissions` is enabled, the bottom status bar shows `[skip
 | `Alt+←` | Focus Sidebar / step layout toward Sidebar (`PTY-only → Split → List-only`) |
 | `Alt+→` | Focus `agy` PTY / step layout toward PTY (`List-only → Split → PTY-only`) |
 | `Alt+↑` / `Alt+↓` | Quick-switch to previous / next session |
+| `Alt+-` / `Alt+=` | Shrink / widen left CC sidebar (`Shift+Alt+←/→` and `Ctrl+Alt+←/→` also supported) |
 | `Ctrl+\` | Toggle Sidebar (`Split ↔ Fullscreen PTY`) |
 | `Ctrl+G` | Fallback focus toggle (`Sidebar ↔ PTY`) for terminals intercepting `Alt+Arrow` |
 | `Shift+PgUp` / `PgDn` | Scroll right-pane PTY scrollback history |
@@ -122,12 +125,13 @@ When `dangerouslySkipPermissions` is enabled, the bottom status bar shows `[skip
 | `g` | Toggle Flat aligned ↔ Grouped by project |
 | `n` | Launch a new `agy` session in a chosen directory |
 | `x` / `K` | Stop running background PTY for the selected session |
-| `[` / `]` | Shrink / widen sidebar width |
+| `[` / `]` (or `<` / `>`) | Shrink / widen sidebar width (`=` or `0` resets to default) |
 | `a` | Toggle interactive sessions vs all (including subagents/workflows) |
 | `r` | Refresh session catalog from disk |
 | `q` | Quit `agy-cc` |
 
 ### Mouse
+- **Drag the `│` divider** left or right to resize the left Command Center sidebar live.
 - **Click** a session in the sidebar to preview/attach; **double-click** (or click the right pane) to focus the `agy` PTY.
 - **Scroll wheel** scrolls the sidebar or right-pane scrollback history. Hold `Shift` for native terminal text selection.
 

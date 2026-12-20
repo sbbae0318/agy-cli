@@ -10,6 +10,8 @@ export type GlobalAction =
   | "quick-next"
   | "toggle-sidebar"
   | "toggle-focus"
+  | "resize-shrink"
+  | "resize-grow"
   | "scroll-up"
   | "scroll-down"
   | "quit";
@@ -150,6 +152,16 @@ export function parseInputChunk(chunk: string): KeyEvent[] {
         i += 2;
         continue;
       }
+      if (second === "-") {
+        events.push({ kind: "global", action: "resize-shrink", raw: seq });
+        i += 2;
+        continue;
+      }
+      if (second === "=" || second === "+") {
+        events.push({ kind: "global", action: "resize-grow", raw: seq });
+        i += 2;
+        continue;
+      }
       events.push({ kind: "raw", raw: seq });
       i += 2;
       continue;
@@ -195,6 +207,14 @@ function mapCsiSequence(seq: string): KeyEvent {
   }
   if (seq === "\x1b[1;3B" || seq === "\x1b[3B") {
     return { kind: "global", action: "quick-next", raw: seq };
+  }
+
+  // Shift+Alt+Left/Right or Ctrl+Alt+Left/Right to resize sidebar from anywhere
+  if (seq === "\x1b[1;4D" || seq === "\x1b[1;7D") {
+    return { kind: "global", action: "resize-shrink", raw: seq };
+  }
+  if (seq === "\x1b[1;4C" || seq === "\x1b[1;7C") {
+    return { kind: "global", action: "resize-grow", raw: seq };
   }
 
   // Shift+PageUp / Shift+PageDown for right-pane scrollback

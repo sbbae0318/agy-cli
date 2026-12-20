@@ -14,14 +14,18 @@ import {
   filterSessions,
   folderLabel,
   loadSessionCatalog,
+  loadUiState,
+  saveUiState,
+  type UiState,
 } from "./store.ts";
-import type {
-  AppOptions,
-  FocusTarget,
-  GroupMode,
-  LayoutMode,
-  SessionRecord,
-  SidebarItem,
+import {
+  DEFAULT_SIDEBAR_WIDTH,
+  type AppOptions,
+  type FocusTarget,
+  type GroupMode,
+  type LayoutMode,
+  type SessionRecord,
+  type SidebarItem,
 } from "./types.ts";
 
 export class CommandCenterApp {
@@ -53,9 +57,15 @@ export class CommandCenterApp {
   private newSessionQuery = "";
   private newSessionSeq = 0;
 
-  // Mouse double-click tracking
+  // Mouse double-click & divider drag tracking
   private lastClickIdx = -1;
   private lastClickAtMs = 0;
+  private draggingDivider = false;
+
+  // Persisted UI state (sidebar width + per-session read timestamps)
+  private uiState: UiState;
+  private stateSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastActiveInputReadAtMs = 0;
 
   // Timers & lifecycle
   private renderTimer: ReturnType<typeof setTimeout> | null = null;
@@ -69,6 +79,7 @@ export class CommandCenterApp {
     this.opts = opts;
     this.groupMode = opts.groupMode;
     this.showAll = opts.showAll;
+    this.uiState = loadUiState(opts.statePath);
   }
 
   private getLayout(): LayoutMetrics {
@@ -86,10 +97,10 @@ export class CommandCenterApp {
     this.running = true;
     this.refreshCatalog();
 
-    // Enter alternate screen, enable raw mode, SGR mouse, bracketed paste
+    // Enter alternate screen, enable raw mode, SGR button-event mouse (click/wheel/drag), bracketed paste
     process.stdin.setRawMode(true);
     process.stdin.resume();
-    process.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?2004h");
+    process.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1002h\x1b[?1006h\x1b[?2004h");
 
     // Signal & terminal listeners
     process.stdin.on("data", this.onStdinData);
@@ -206,6 +217,12 @@ export class CommandCenterApp {
           if (this.focus === "pty") this.navigateLeft();
           else if (this.focus === "sidebar") this.navigateRight();
           return;
+        case "resize-shrink":
+          this.resizeSidebarBy(-4);
+          return;
+        case "resize-grow":
+          this.resizeSidebarBy(4);
+          return;
         case "quick-prev":
           this.quickSwitchSession(-1);
           return;
@@ -231,6 +248,13 @@ export class CommandCenterApp {
     if (this.focus === "pty") {
       const activePty = this.getActivePty();
       if (activePty) {
+        if (this.activeSessionId) {
+          const now = Date.now();
+          if (now - this.lastActiveInputReadAtMs > 5000) {
+            this.lastActiveInputReadAtMs = now;
+            this.markSessionRead(this.activeSessionId, false);
+          }
+        }
         if (ev.kind === "paste") {
           activePty.sendUserInput(
             activePty.terminal.modes.bracketedPasteMode ? ev.raw : ev.text
@@ -261,6 +285,37 @@ export class CommandCenterApp {
 
   private handleMouse(ev: Extract<KeyEvent, { kind: "mouse" }>): void {
     const layout = this.getLayout();
+    const isMotion = (ev.button & 32) !== 0;
+
+    // Active divider drag tracking
+    if (this.draggingDivider) {
+      if (ev.release) {
+        this.draggingDivider = false;
+        this.persistSidebarWidth();
+        this.flashStatus(`Sidebar width: ${this.opts.sidebarWidth} cols`);
+        return;
+      }
+      if (isMotion) {
+        this.setSidebarWidth(ev.x - 1, false);
+      }
+      return;
+    }
+
+    // Start dragging when pressing left mouse button on the vertical divider (`│`)
+    if (
+      ev.button === 0 &&
+      !ev.release &&
+      layout.mode === "split" &&
+      layout.dividerCol >= 0 &&
+      ev.x === layout.dividerCol + 1 &&
+      ev.y <= layout.ptyRows
+    ) {
+      this.draggingDivider = true;
+      this.renderer.invalidate();
+      this.scheduleRender();
+      return;
+    }
+
     const inSidebar =
       layout.sidebarCols > 0 && ev.x <= layout.sidebarCols && ev.y <= layout.ptyRows;
     const inPty =
@@ -286,9 +341,25 @@ export class CommandCenterApp {
       return;
     }
 
+    // Ignore pure motion outside divider unless child PTY wants mouse tracking
+    if (isMotion) {
+      if (inPty && this.focus === "pty") {
+        const pty = this.getActivePty();
+        if (pty && pty.terminal.modes.mouseTrackingMode !== "none") {
+          pty.writeRaw(
+            translateSgrMouse(ev.button, ev.x, ev.y, ev.release, layout.ptyX, layout.ptyY)
+          );
+        }
+      }
+      return;
+    }
+
     // Left click press (button === 0 && !release)
     if (ev.button === 0 && !ev.release) {
       if (inSidebar) {
+        if (this.focus === "pty" && this.activeSessionId) {
+          this.markSessionRead(this.activeSessionId, false);
+        }
         if (this.focus === "pty" || this.focus === "new-session") {
           this.focus = "sidebar";
         }
@@ -321,6 +392,9 @@ export class CommandCenterApp {
         if (pty && this.focus !== "new-session") {
           this.focus = "pty";
           pty.setActive(true);
+          if (this.activeSessionId) {
+            this.markSessionRead(this.activeSessionId, false);
+          }
           if (pty.terminal.modes.mouseTrackingMode !== "none") {
             pty.writeRaw(
               translateSgrMouse(ev.button, ev.x, ev.y, ev.release, layout.ptyX, layout.ptyY)
@@ -422,12 +496,13 @@ export class CommandCenterApp {
       this.openNewSessionModal();
     } else if (ch === "x" || ch === "K") {
       this.stopSelectedPty();
-    } else if (ch === "[") {
-      this.opts.sidebarWidth = Math.max(28, this.opts.sidebarWidth - 4);
-      this.onResize();
-    } else if (ch === "]") {
-      this.opts.sidebarWidth = Math.min(68, this.opts.sidebarWidth + 4);
-      this.onResize();
+    } else if (ch === "[" || ch === "<") {
+      this.resizeSidebarBy(-4);
+    } else if (ch === "]" || ch === ">") {
+      this.resizeSidebarBy(4);
+    } else if (ch === "=" || ch === "0") {
+      this.setSidebarWidth(DEFAULT_SIDEBAR_WIDTH, true);
+      this.flashStatus(`Sidebar width reset: ${this.opts.sidebarWidth} cols`);
     }
   }
 
@@ -564,6 +639,7 @@ export class CommandCenterApp {
     this.newSessionSeq += 1;
     const tempId = `new-session-${this.newSessionSeq}`;
     const folder = folderLabel(cwd);
+    const now = Date.now();
     const rec: SessionRecord = {
       id: tempId,
       rawTitle: `New session #${this.newSessionSeq}`,
@@ -571,7 +647,9 @@ export class CommandCenterApp {
       preview: "",
       cwd,
       folder,
-      updatedAtMs: Date.now(),
+      updatedAtMs: now,
+      lastReplyAtMs: 0,
+      lastReadAtMs: now,
       stepCount: 0,
       pinned: false,
       archived: false,
@@ -619,6 +697,9 @@ export class CommandCenterApp {
     }
 
     if (this.focus === "pty") {
+      if (this.activeSessionId) {
+        this.markSessionRead(this.activeSessionId, false);
+      }
       this.getActivePty()?.setActive(false);
       this.focus = "sidebar";
       this.scheduleRender();
@@ -747,9 +828,11 @@ export class CommandCenterApp {
   private attachToSession(sessionId: string, focusPty: boolean): void {
     const prev = this.getActivePty();
     if (prev && prev.key !== sessionId) {
+      this.markSessionRead(prev.key, false);
       prev.setActive(false);
     }
     this.activeSessionId = sessionId;
+    this.markSessionRead(sessionId, false);
     const next = this.livePtys.get(sessionId);
     if (next) {
       const layout = this.getLayout();
@@ -763,6 +846,61 @@ export class CommandCenterApp {
     }
     this.renderer.invalidate();
     this.scheduleRender();
+  }
+
+  private resizeSidebarBy(delta: number): void {
+    if (this.layoutMode === "pty-only") {
+      this.layoutMode = "split";
+    }
+    this.setSidebarWidth(this.opts.sidebarWidth + delta, true);
+    this.flashStatus(`Sidebar width: ${this.opts.sidebarWidth} cols`);
+  }
+
+  private setSidebarWidth(targetCols: number, persist: boolean): void {
+    const termCols = process.stdout.columns || 120;
+    const maxSidebar = Math.max(28, Math.min(termCols - 22, Math.floor(termCols * 0.75)));
+    const clamped = Math.max(28, Math.min(maxSidebar, Math.round(targetCols)));
+    if (clamped !== this.opts.sidebarWidth || this.layoutMode !== "split") {
+      this.opts.sidebarWidth = clamped;
+      this.onResize();
+    }
+    if (persist) {
+      this.persistSidebarWidth();
+    }
+  }
+
+  private persistSidebarWidth(): void {
+    this.uiState.sidebarWidth = this.opts.sidebarWidth;
+    this.scheduleStateSave();
+  }
+
+  private markSessionRead(sessionId: string, triggerRender = true): void {
+    const now = Date.now();
+    this.uiState.readTimes[sessionId] = now;
+    for (const s of this.catalog) {
+      if (s.id === sessionId) {
+        s.lastReadAtMs = Math.max(s.lastReadAtMs, now);
+        break;
+      }
+    }
+    for (const s of this.tempSessions) {
+      if (s.id === sessionId) {
+        s.lastReadAtMs = Math.max(s.lastReadAtMs, now);
+        break;
+      }
+    }
+    this.scheduleStateSave();
+    if (triggerRender) {
+      this.scheduleRender();
+    }
+  }
+
+  private scheduleStateSave(): void {
+    if (this.stateSaveTimer) return;
+    this.stateSaveTimer = setTimeout(() => {
+      this.stateSaveTimer = null;
+      saveUiState(this.opts.statePath, this.uiState);
+    }, 400);
   }
 
   private stopSelectedPty(): void {
@@ -828,6 +966,7 @@ export class CommandCenterApp {
     this.catalog = loadSessionCatalog({
       agyDataDir: this.opts.agyDataDir,
       cwdMapPath: this.opts.cwdMapPath,
+      readTimes: this.uiState.readTimes,
       includeSubagents: this.showAll,
     });
     this.rebuildItems(keepId);
@@ -886,6 +1025,7 @@ export class CommandCenterApp {
         filterQuery: this.filterQuery,
         showAll: this.showAll,
         skipPermissions: this.opts.agyArgs.includes("--dangerously-skip-permissions"),
+        draggingDivider: this.draggingDivider,
         statusMessage: this.statusMessage,
         spinnerFrame: this.spinnerFrame,
         newSessionWorkspaces: this.filteredWorkspaces,
@@ -911,7 +1051,7 @@ export class CommandCenterApp {
     process.off("uncaughtException", this.onFatalError);
 
     // Disable mouse, bracketed paste, show cursor, leave alternate screen
-    process.stdout.write("\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?25h\x1b[0m\x1b[?1049l");
+    process.stdout.write("\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[0m\x1b[?1049l");
   }
 
   quit(): void {
@@ -921,6 +1061,14 @@ export class CommandCenterApp {
     if (this.pollTimer) clearInterval(this.pollTimer);
     if (this.spinnerTimer) clearInterval(this.spinnerTimer);
     if (this.statusClearTimer) clearTimeout(this.statusClearTimer);
+    if (this.stateSaveTimer) {
+      clearTimeout(this.stateSaveTimer);
+      this.stateSaveTimer = null;
+    }
+    if (this.activeSessionId && this.focus === "pty") {
+      this.uiState.readTimes[this.activeSessionId] = Date.now();
+    }
+    saveUiState(this.opts.statePath, this.uiState);
 
     for (const pty of this.livePtys.values()) {
       pty.dispose();

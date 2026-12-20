@@ -10,10 +10,29 @@ import {
 
 describe("CLI args and user config", () => {
   test("defaults to empty agyArgs when config file does not exist", () => {
-    const parsed = parseCliArgs([], "/tmp/nonexistent-agy-cc-config.json");
+    const parsed = parseCliArgs(
+      [],
+      "/tmp/nonexistent-agy-cc-config.json",
+      "/tmp/nonexistent-agy-cc-state.json"
+    );
     expect("help" in parsed).toBe(false);
     if ("help" in parsed) return;
     expect(parsed.agyArgs).toEqual([]);
+    expect(parsed.sidebarWidth).toBe(52);
+  });
+
+  test("restores persisted sidebarWidth from state.json when not set in config", () => {
+    const dir = mkdtempSync(join(tmpdir(), "agy-cc-state-"));
+    try {
+      const statePath = join(dir, "state.json");
+      writeFileSync(statePath, JSON.stringify({ sidebarWidth: 64, readTimes: {} }));
+      const parsed = parseCliArgs([], "/tmp/nonexistent-agy-cc-config.json", statePath);
+      expect("help" in parsed).toBe(false);
+      if ("help" in parsed) return;
+      expect(parsed.sidebarWidth).toBe(64);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("loads dangerouslySkipPermissions and agyArgs from config.json", () => {

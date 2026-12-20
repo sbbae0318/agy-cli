@@ -1,7 +1,18 @@
 import { Database } from "bun:sqlite";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, normalize } from "node:path";
+import { basename, dirname, join, normalize } from "node:path";
 import type { GroupMode, SessionRecord, SidebarItem } from "./types.ts";
 
 export interface AnnotationInfo {
@@ -10,6 +21,12 @@ export interface AnnotationInfo {
   archived: boolean;
   starred: boolean;
   markedUnread: boolean;
+  lastViewAtMs: number;
+}
+
+export interface UiState {
+  sidebarWidth?: number;
+  readTimes: Record<string, number>;
 }
 
 const FOLDER_PREFIX_RE = /^([^|]{1,24})\s*\|\s*(.*)$/;
@@ -29,7 +46,18 @@ export function parseAnnotationPbtxt(content: string): AnnotationInfo {
   const archived = /\barchived\s*:\s*true\b/.test(content);
   const starred = /\bstarred\s*:\s*true\b/.test(content);
   const markedUnread = /\bmarked_as_unread\s*:\s*true\b/.test(content);
-  return { title, pinned, archived, starred, markedUnread };
+  let lastViewAtMs = 0;
+  const viewMatch = content.match(
+    /\blast_user_view_time\s*:\s*\{\s*seconds\s*:\s*(\d+)(?:\s+nanos\s*:\s*(\d+))?/
+  );
+  if (viewMatch && viewMatch[1]) {
+    const secs = Number(viewMatch[1]);
+    const nanos = viewMatch[2] ? Number(viewMatch[2]) : 0;
+    if (Number.isFinite(secs) && secs > 0) {
+      lastViewAtMs = secs * 1000 + Math.floor(nanos / 1_000_000);
+    }
+  }
+  return { title, pinned, archived, starred, markedUnread, lastViewAtMs };
 }
 
 function unescapePbtxtString(raw: string): string {
@@ -191,6 +219,136 @@ export function formatRelativeAge(timestampMs: number, nowMs = Date.now()): stri
   return `${Math.floor(day / 365)}y`;
 }
 
+export function formatLocalTimestamp(timestampMs: number): string {
+  if (!timestampMs || timestampMs <= 0) return "(never)";
+  const d = new Date(timestampMs);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+interface TranscriptReplyCacheEntry {
+  mtimeMs: number;
+  size: number;
+  lastReplyAtMs: number;
+}
+
+const transcriptReplyCache = new Map<string, TranscriptReplyCacheEntry>();
+
+function scanTranscriptTailForReplyMs(
+  filePath: string,
+  fileSize: number,
+  windowBytes: number
+): number {
+  const start = Math.max(0, fileSize - windowBytes);
+  const len = fileSize - start;
+  if (len <= 0) return 0;
+
+  let fd: number | null = null;
+  try {
+    fd = openSync(filePath, "r");
+    const buf = Buffer.allocUnsafe(len);
+    const bytesRead = readSync(fd, buf, 0, len, start);
+    const text = buf.subarray(0, bytesRead).toString("utf8");
+    const lines = text.split("\n");
+    const firstIdx = start > 0 ? 1 : 0; // discard truncated first line when seeking mid-file
+    for (let i = lines.length - 1; i >= firstIdx; i--) {
+      const line = lines[i]!;
+      if (!line.includes('"PLANNER_RESPONSE"')) continue;
+      try {
+        const obj = JSON.parse(line) as { type?: string; created_at?: string };
+        if (obj.type === "PLANNER_RESPONSE" && obj.created_at) {
+          const ms = parseAgyTimestampMs(obj.created_at);
+          if (ms > 0) return ms;
+        }
+      } catch {
+        // skip malformed line
+      }
+    }
+  } catch {
+    return 0;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return 0;
+}
+
+/**
+ * Read the latest `PLANNER_RESPONSE` timestamp from a conversation's transcript.jsonl tail.
+ * Results are cached by (mtimeMs, size) so unchanged files perform zero disk reads.
+ */
+export function readLastReplyTimestampMs(transcriptPath: string): number {
+  if (!existsSync(transcriptPath)) return 0;
+  let st;
+  try {
+    st = statSync(transcriptPath);
+  } catch {
+    return 0;
+  }
+  const cached = transcriptReplyCache.get(transcriptPath);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+    return cached.lastReplyAtMs;
+  }
+
+  let ms = scanTranscriptTailForReplyMs(transcriptPath, st.size, 65536);
+  if (ms === 0 && st.size > 65536) {
+    ms = scanTranscriptTailForReplyMs(transcriptPath, st.size, 262144);
+  }
+  transcriptReplyCache.set(transcriptPath, {
+    mtimeMs: st.mtimeMs,
+    size: st.size,
+    lastReplyAtMs: ms,
+  });
+  return ms;
+}
+
+export function defaultUiStatePath(homeDir = homedir()): string {
+  const xdgCache = process.env.XDG_CACHE_HOME;
+  if (xdgCache && xdgCache.trim()) {
+    return join(xdgCache, "agy-cc", "state.json");
+  }
+  return join(homeDir, ".cache", "agy-cc", "state.json");
+}
+
+export function loadUiState(statePath: string): UiState {
+  if (!statePath || !existsSync(statePath)) return { readTimes: {} };
+  try {
+    const raw = JSON.parse(readFileSync(statePath, "utf8")) as Record<string, unknown>;
+    const readTimes: Record<string, number> = {};
+    if (raw.readTimes && typeof raw.readTimes === "object") {
+      for (const [k, v] of Object.entries(raw.readTimes as Record<string, unknown>)) {
+        if (typeof v === "number" && Number.isFinite(v) && v > 0) {
+          readTimes[k] = v;
+        }
+      }
+    }
+    const sidebarWidth =
+      typeof raw.sidebarWidth === "number" && Number.isFinite(raw.sidebarWidth)
+        ? raw.sidebarWidth
+        : undefined;
+    return { sidebarWidth, readTimes };
+  } catch {
+    return { readTimes: {} };
+  }
+}
+
+export function saveUiState(statePath: string, state: UiState): void {
+  if (!statePath) return;
+  try {
+    mkdirSync(dirname(statePath), { recursive: true });
+    const tmp = `${statePath}.tmp`;
+    writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", "utf8");
+    renameSync(tmp, statePath);
+  } catch {
+    // Non-fatal persistence error
+  }
+}
+
 function loadAnnotationsDir(annotationsDir: string): Map<string, AnnotationInfo> {
   const result = new Map<string, AnnotationInfo>();
   if (!existsSync(annotationsDir)) return result;
@@ -279,6 +437,7 @@ function inferCwdFromFolderHint(
 export interface LoadCatalogOptions {
   agyDataDir?: string;
   cwdMapPath?: string;
+  readTimes?: Record<string, number>;
   includeArchived?: boolean;
   includeSubagents?: boolean;
   homeDir?: string;
@@ -444,6 +603,20 @@ export function loadSessionCatalog(opts: LoadCatalogOptions = {}): SessionRecord
 
     const displayTitle = cleanTitle || preview || id.slice(0, 8);
     const updatedAtMs = parseAgyTimestampMs(row.last_modified_time);
+    const transcriptPath = join(
+      agyDataDir,
+      "brain",
+      id,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl"
+    );
+    const txReplyMs = readLastReplyTimestampMs(transcriptPath);
+    const lastReplyAtMs = txReplyMs || updatedAtMs;
+    const lastReadAtMs = Math.max(
+      ann?.lastViewAtMs ?? 0,
+      opts.readTimes?.[id] ?? 0
+    );
 
     // Skip completely empty ghost rows (step_count=0 and timestamp=0 and no title)
     if (!opts.includeSubagents && (row.step_count ?? 0) === 0 && updatedAtMs === 0 && !rawTitleCandidate) {
@@ -458,6 +631,8 @@ export function loadSessionCatalog(opts: LoadCatalogOptions = {}): SessionRecord
       cwd,
       folder,
       updatedAtMs,
+      lastReplyAtMs,
+      lastReadAtMs,
       stepCount: row.step_count ?? 0,
       pinned: ann?.pinned ?? false,
       archived: ann?.archived ?? false,
@@ -469,10 +644,10 @@ export function loadSessionCatalog(opts: LoadCatalogOptions = {}): SessionRecord
     });
   }
 
-  // Sort: Pinned first, then most recently updated descending
+  // Sort: Pinned first, then most recent reply/activity descending (never scrambled by mere reads)
   records.sort((a, b) => {
     if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-    return b.updatedAtMs - a.updatedAtMs;
+    return Math.max(b.lastReplyAtMs, b.updatedAtMs) - Math.max(a.lastReplyAtMs, a.updatedAtMs);
   });
 
   return records;

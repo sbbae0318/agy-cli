@@ -5,10 +5,12 @@ import { CommandCenterApp } from "./app.ts";
 import {
   defaultAgyDataDir,
   defaultCwdMapPath,
+  defaultUiStatePath,
   formatRelativeAge,
   loadSessionCatalog,
+  loadUiState,
 } from "./store.ts";
-import type { AppOptions, GroupMode } from "./types.ts";
+import { DEFAULT_SIDEBAR_WIDTH, type AppOptions, type GroupMode } from "./types.ts";
 import { padLeftDisplay, padRightDisplay } from "./unicode.ts";
 
 export const SKIP_PERMISSIONS_FLAG = "--dangerously-skip-permissions";
@@ -75,7 +77,7 @@ Options:
   --open <id-prefix>                 Immediately open & attach matching session on launch
   --grouped                          Start sidebar grouped by project folder
   --flat                             Start sidebar in flat aligned mode (default)
-  --sidebar-width <N>                Initial sidebar width in columns (default: 46)
+  --sidebar-width <N>                Initial sidebar width in columns (default: 52)
   --all                              Include subagent / workflow conversations
   --poll-ms <N>                      Catalog refresh interval in ms (default: 3000)
   --dangerously-skip-permissions     Pass --dangerously-skip-permissions to child agy sessions
@@ -91,15 +93,17 @@ Config (~/.config/agy-cc/config.json):
 Keybindings:
   Alt+← / Alt+→          Switch focus / step layout (List ↔ Split ↔ Fullscreen PTY)
   Alt+↑ / Alt+↓          Quick-switch to prev/next session from anywhere
+  Alt+- / Alt+=          Shrink / widen left CC sidebar (or drag │ divider with mouse)
   Ctrl+\\                 Toggle sidebar (Split ↔ Fullscreen PTY)
   Ctrl+G                 Fallback focus toggle (Sidebar ↔ PTY)
   Shift+PgUp / PgDn      Scroll right-pane PTY scrollback history
-  Sidebar: ↑↓/jk Move · Enter/→ Attach · / Filter · g Group · n New · x Stop PTY · r Refresh · q Quit
+  Sidebar: ↑↓/jk Move · Enter/→ Attach · / Filter · g Group · [/]= Resize · n New · x Stop · q Quit
 `;
 
 export function parseCliArgs(
   argv: string[],
-  configPathOverride?: string
+  configPathOverride?: string,
+  statePathOverride?: string
 ): AppOptions | { help: true } {
   // Pre-scan for --config and --help before applying config defaults
   let configPath =
@@ -117,19 +121,25 @@ export function parseCliArgs(
     }
   }
 
+  const statePath = statePathOverride ?? defaultUiStatePath();
+  const uiState = loadUiState(statePath);
   const cfg = loadUserConfig(configPath);
   const agyArgs: string[] = [...(cfg.agyArgs ?? [])];
   if (cfg.dangerouslySkipPermissions && !agyArgs.includes(SKIP_PERMISSIONS_FLAG)) {
     agyArgs.unshift(SKIP_PERMISSIONS_FLAG);
   }
 
+  const initialWidth =
+    cfg.sidebarWidth ?? uiState.sidebarWidth ?? DEFAULT_SIDEBAR_WIDTH;
+
   const opts: AppOptions = {
     agyDataDir: defaultAgyDataDir(),
     cwdMapPath: defaultCwdMapPath(),
+    statePath,
     agyBin: process.env.AGY_BIN || cfg.agyBin || "agy",
     agyArgs,
     groupMode: cfg.groupMode ?? "flat",
-    sidebarWidth: Math.max(28, cfg.sidebarWidth ?? 46),
+    sidebarWidth: Math.max(28, initialWidth),
     showAll: cfg.showAll ?? false,
     pollIntervalMs: Math.max(500, cfg.pollIntervalMs ?? 3000),
   };
@@ -166,7 +176,7 @@ export function parseCliArgs(
     } else if (arg.startsWith("--open=")) {
       opts.openPrefix = arg.slice("--open=".length);
     } else if (arg === "--sidebar-width" && argv[i + 1]) {
-      opts.sidebarWidth = Math.max(28, Number(argv[++i]) || 46);
+      opts.sidebarWidth = Math.max(28, Number(argv[++i]) || DEFAULT_SIDEBAR_WIDTH);
     } else if (arg === "--poll-ms" && argv[i + 1]) {
       opts.pollIntervalMs = Math.max(500, Number(argv[++i]) || 3000);
     } else if (arg === "--agy-bin" && argv[i + 1]) {
@@ -180,35 +190,47 @@ export function parseCliArgs(
 }
 
 function printSessionTable(opts: AppOptions): void {
+  const uiState = loadUiState(opts.statePath);
   const sessions = loadSessionCatalog({
     agyDataDir: opts.agyDataDir,
     cwdMapPath: opts.cwdMapPath,
+    readTimes: uiState.readTimes,
     includeSubagents: opts.showAll,
   });
   const cols = process.stdout.columns || 120;
   const folderW = 14;
-  const ageW = 4;
+  const repW = 4;
+  const rdW = 4;
   const idW = 8;
   const statusW = 1;
-  // format: `  <folder> | <title>  <status> <age>  <id>`
-  const titleW = Math.max(16, cols - (2 + folderW + 3 + 2 + statusW + 1 + ageW + 2 + idW));
+  // format: `  <folder> | <title>  <status> <rep> <rd>  <id>`
+  const titleW = Math.max(16, cols - (2 + folderW + 3 + 2 + statusW + 1 + repW + 1 + rdW + 2 + idW));
   const now = Date.now();
 
+  console.log(
+    `  ${padRightDisplay("PROJECT", folderW)} | ` +
+      `${padRightDisplay("SESSION", titleW)}  ` +
+      `  ${padLeftDisplay("REP", repW)} ${padLeftDisplay("RD", rdW)}  ` +
+      `ID`
+  );
   for (const s of sessions) {
     const st = s.dbStatus === "CASCADE_RUN_STATUS_RUNNING" ? "◐" : "·";
     const row =
       `  ${padRightDisplay(s.folder, folderW, ".")} | ` +
       `${padRightDisplay(s.title, titleW)}  ` +
-      `${st} ${padLeftDisplay(formatRelativeAge(s.updatedAtMs, now), ageW)}  ` +
+      `${st} ${padLeftDisplay(formatRelativeAge(s.lastReplyAtMs, now), repW)} ` +
+      `${padLeftDisplay(formatRelativeAge(s.lastReadAtMs, now), rdW)}  ` +
       `${s.id.slice(0, idW)}`;
     console.log(row);
   }
 }
 
 function printSessionJson(opts: AppOptions): void {
+  const uiState = loadUiState(opts.statePath);
   const sessions = loadSessionCatalog({
     agyDataDir: opts.agyDataDir,
     cwdMapPath: opts.cwdMapPath,
+    readTimes: uiState.readTimes,
     includeSubagents: opts.showAll,
   });
   console.log(JSON.stringify(sessions, null, 2));

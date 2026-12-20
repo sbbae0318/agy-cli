@@ -9,20 +9,25 @@ import {
   folderLabel,
   formatRelativeAge,
   loadSessionCatalog,
+  loadUiState,
   parseAnnotationPbtxt,
   parseWorkspaceUri,
+  readLastReplyTimestampMs,
+  saveUiState,
   splitPrefixedTitle,
 } from "../src/store.ts";
+import { hasUnreadReply } from "../src/renderer.ts";
 
 describe("store parsers", () => {
-  test("parses annotation .pbtxt including octal UTF-8 escapes", () => {
+  test("parses annotation .pbtxt including octal UTF-8 escapes and last_user_view_time", () => {
     const pbtxt =
-      'title:"web-app\\342\\240\\200 | API \\354\\235\\270\\355\\224\\204\\353\\235\\274" pinned:true archived:false marked_as_unread:true';
+      'title:"web-app\\342\\240\\200 | API \\354\\235\\270\\355\\224\\204\\353\\235\\274" pinned:true archived:false last_user_view_time:{seconds:1797751700 nanos:500000000} marked_as_unread:true';
     const parsed = parseAnnotationPbtxt(pbtxt);
     expect(parsed.title).toBe("web-app\u2800 | API 인프라");
     expect(parsed.pinned).toBe(true);
     expect(parsed.archived).toBe(false);
     expect(parsed.markedUnread).toBe(true);
+    expect(parsed.lastViewAtMs).toBe(1797751700500);
   });
 
   test("splits braille-padded prefix without duplicating folder", () => {
@@ -173,6 +178,49 @@ describe("store parsers", () => {
         "group-header",
         "session",
       ]);
+
+      // Separate Reply vs Read timestamps from transcript PLANNER_RESPONSE + persisted UI state
+      const txDir = join(
+        agyDir,
+        "brain",
+        "bbbb2222-0000-0000-0000-000000000002",
+        ".system_generated",
+        "logs"
+      );
+      mkdirSync(txDir, { recursive: true });
+      const txPath = join(txDir, "transcript.jsonl");
+      writeFileSync(
+        txPath,
+        [
+          JSON.stringify({ type: "USER_INPUT", created_at: "2026-12-20T07:20:00Z" }),
+          JSON.stringify({ type: "PLANNER_RESPONSE", created_at: "2026-12-20T07:45:00Z" }),
+          JSON.stringify({ type: "USER_INPUT", created_at: "2026-12-20T07:50:00Z" }),
+        ].join("\n") + "\n"
+      );
+      expect(readLastReplyTimestampMs(txPath)).toBe(Date.parse("2026-12-20T07:45:00Z"));
+
+      const stateFile = join(root, "state.json");
+      const readAtOlder = Date.parse("2026-12-20T07:30:00Z");
+      saveUiState(stateFile, {
+        sidebarWidth: 60,
+        readTimes: { "bbbb2222-0000-0000-0000-000000000002": readAtOlder },
+      });
+      const loadedState = loadUiState(stateFile);
+      expect(loadedState.sidebarWidth).toBe(60);
+
+      const sessionsWithReads = loadSessionCatalog({
+        agyDataDir: agyDir,
+        cwdMapPath: join(root, "missing-cwd-map.json"),
+        readTimes: loadedState.readTimes,
+        homeDir: fakeHome,
+      });
+      const s2 = sessionsWithReads.find(
+        (s) => s.id === "bbbb2222-0000-0000-0000-000000000002"
+      )!;
+      expect(s2.lastReplyAtMs).toBe(Date.parse("2026-12-20T07:45:00Z"));
+      expect(s2.lastReadAtMs).toBe(readAtOlder);
+      expect(hasUnreadReply(s2, false)).toBe(true);
+      expect(hasUnreadReply(s2, true)).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

@@ -21,8 +21,12 @@ export interface SessionRecord {
   cwd: string;
   /** Display folder label (e.g. "api-server", "~", "web-app") */
   folder: string;
-  /** Last modified timestamp (ms since epoch) */
+  /** Last modified timestamp from AGY DB (ms since epoch) */
   updatedAtMs: number;
+  /** Last assistant/agent reply timestamp (ms since epoch; from transcript PLANNER_RESPONSE, fallback updatedAtMs) */
+  lastReplyAtMs: number;
+  /** Last time the user viewed/checked this session (ms since epoch; 0 if never recorded) */
+  lastReadAtMs: number;
   /** Step count from SQLite (for metadata/filtering, never shown as noisy column) */
   stepCount: number;
   /** Whether conversation is pinned in annotations */
@@ -59,9 +63,12 @@ export interface SidebarItem {
   session?: SessionRecord;
 }
 
+export const DEFAULT_SIDEBAR_WIDTH = 52;
+
 export interface AppOptions {
   agyDataDir: string;
   cwdMapPath: string;
+  statePath: string;
   agyBin: string;
   agyArgs: string[];
   groupMode: GroupMode;
