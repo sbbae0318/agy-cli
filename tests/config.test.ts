@@ -1,0 +1,61 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  loadUserConfig,
+  parseCliArgs,
+  SKIP_PERMISSIONS_FLAG,
+} from "../src/main.ts";
+
+describe("CLI args and user config", () => {
+  test("defaults to empty agyArgs when config file does not exist", () => {
+    const parsed = parseCliArgs([], "/tmp/nonexistent-agy-cc-config.json");
+    expect("help" in parsed).toBe(false);
+    if ("help" in parsed) return;
+    expect(parsed.agyArgs).toEqual([]);
+  });
+
+  test("loads dangerouslySkipPermissions and agyArgs from config.json", () => {
+    const dir = mkdtempSync(join(tmpdir(), "agy-cc-cfg-"));
+    try {
+      const cfgPath = join(dir, "config.json");
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          dangerouslySkipPermissions: true,
+          agyArgs: ["--mode", "auto"],
+          groupMode: "grouped",
+          sidebarWidth: 50,
+        })
+      );
+
+      expect(loadUserConfig(cfgPath).dangerouslySkipPermissions).toBe(true);
+
+      const parsed = parseCliArgs([], cfgPath);
+      expect("help" in parsed).toBe(false);
+      if ("help" in parsed) return;
+      expect(parsed.agyArgs).toEqual([SKIP_PERMISSIONS_FLAG, "--mode", "auto"]);
+      expect(parsed.groupMode).toBe("grouped");
+      expect(parsed.sidebarWidth).toBe(50);
+
+      // CLI --no-dangerously-skip-permissions overrides config
+      const safe = parseCliArgs(["--no-dangerously-skip-permissions"], cfgPath);
+      expect("help" in safe).toBe(false);
+      if ("help" in safe) return;
+      expect(safe.agyArgs).toEqual(["--mode", "auto"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("supports CLI --dangerously-skip-permissions and -- passthrough", () => {
+    const parsed = parseCliArgs(
+      [SKIP_PERMISSIONS_FLAG, "--", "--effort", "high"],
+      "/tmp/nonexistent-agy-cc-config.json"
+    );
+    expect("help" in parsed).toBe(false);
+    if ("help" in parsed) return;
+    expect(parsed.agyArgs).toEqual([SKIP_PERMISSIONS_FLAG, "--effort", "high"]);
+  });
+});

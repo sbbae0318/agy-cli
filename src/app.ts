@@ -591,7 +591,7 @@ export class CommandCenterApp {
 
     const pty = new PtySession({
       key: tempId,
-      command: [this.opts.agyBin],
+      command: [this.opts.agyBin, ...this.opts.agyArgs],
       cwd,
       cols: ptyCols,
       rows: ptyRows,
@@ -725,8 +725,8 @@ export class CommandCenterApp {
         this.livePtys.delete(session.id);
       }
       const cmd = session.isNewTemp
-        ? [this.opts.agyBin]
-        : [this.opts.agyBin, "-r", session.id];
+        ? [this.opts.agyBin, ...this.opts.agyArgs]
+        : [this.opts.agyBin, ...this.opts.agyArgs, "-r", session.id];
       pty = new PtySession({
         key: session.id,
         command: cmd,
@@ -885,6 +885,7 @@ export class CommandCenterApp {
         livePtys: this.livePtys,
         filterQuery: this.filterQuery,
         showAll: this.showAll,
+        skipPermissions: this.opts.agyArgs.includes("--dangerously-skip-permissions"),
         statusMessage: this.statusMessage,
         spinnerFrame: this.spinnerFrame,
         newSessionWorkspaces: this.filteredWorkspaces,

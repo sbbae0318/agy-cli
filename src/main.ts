@@ -1,3 +1,6 @@
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { CommandCenterApp } from "./app.ts";
 import {
   defaultAgyDataDir,
@@ -5,26 +8,85 @@ import {
   formatRelativeAge,
   loadSessionCatalog,
 } from "./store.ts";
-import type { AppOptions } from "./types.ts";
+import type { AppOptions, GroupMode } from "./types.ts";
 import { padLeftDisplay, padRightDisplay } from "./unicode.ts";
+
+export const SKIP_PERMISSIONS_FLAG = "--dangerously-skip-permissions";
+
+export interface UserConfig {
+  agyBin?: string;
+  agyArgs?: string[];
+  dangerouslySkipPermissions?: boolean;
+  groupMode?: GroupMode;
+  sidebarWidth?: number;
+  showAll?: boolean;
+  pollIntervalMs?: number;
+}
+
+export function defaultConfigPath(homeDir = homedir()): string {
+  const xdg = process.env.XDG_CONFIG_HOME;
+  if (xdg && xdg.trim()) {
+    return join(xdg, "agy-cc", "config.json");
+  }
+  return join(homeDir, ".config", "agy-cc", "config.json");
+}
+
+export function loadUserConfig(configPath: string): UserConfig {
+  if (!configPath || !existsSync(configPath)) return {};
+  try {
+    const raw = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>;
+    if (!raw || typeof raw !== "object") return {};
+    const cfg: UserConfig = {};
+    if (typeof raw.agyBin === "string" && raw.agyBin.trim()) {
+      cfg.agyBin = raw.agyBin.trim();
+    }
+    if (Array.isArray(raw.agyArgs)) {
+      cfg.agyArgs = raw.agyArgs.filter((x): x is string => typeof x === "string" && x.length > 0);
+    }
+    if (typeof raw.dangerouslySkipPermissions === "boolean") {
+      cfg.dangerouslySkipPermissions = raw.dangerouslySkipPermissions;
+    }
+    if (raw.groupMode === "flat" || raw.groupMode === "grouped") {
+      cfg.groupMode = raw.groupMode;
+    }
+    if (typeof raw.sidebarWidth === "number" && Number.isFinite(raw.sidebarWidth)) {
+      cfg.sidebarWidth = raw.sidebarWidth;
+    }
+    if (typeof raw.showAll === "boolean") {
+      cfg.showAll = raw.showAll;
+    }
+    if (typeof raw.pollIntervalMs === "number" && Number.isFinite(raw.pollIntervalMs)) {
+      cfg.pollIntervalMs = raw.pollIntervalMs;
+    }
+    return cfg;
+  } catch {
+    return {};
+  }
+}
 
 const HELP_TEXT = `agy-cc — PTY-embedded Command Center for Google Antigravity CLI (agy)
 
 Usage:
-  agy-cc [options]
+  agy-cc [options] [-- <extra agy flags...>]
 
 Options:
-  --list                 Print aligned session table and exit
-  --json                 Print discovered sessions as JSON and exit
-  --open <id-prefix>     Immediately open & attach matching session on launch
-  --grouped              Start sidebar grouped by project folder
-  --flat                 Start sidebar in flat aligned mode (default)
-  --sidebar-width <N>    Initial sidebar width in columns (default: 46)
-  --all                  Include subagent / workflow conversations
-  --poll-ms <N>          Catalog refresh interval in ms (default: 3000)
-  --agy-bin <path>       Override agy binary (default: agy)
-  --data-dir <path>      Override AGY data dir (default: ~/.gemini/antigravity-cli)
-  -h, --help             Show this help
+  --list                             Print aligned session table and exit
+  --json                             Print discovered sessions as JSON and exit
+  --open <id-prefix>                 Immediately open & attach matching session on launch
+  --grouped                          Start sidebar grouped by project folder
+  --flat                             Start sidebar in flat aligned mode (default)
+  --sidebar-width <N>                Initial sidebar width in columns (default: 46)
+  --all                              Include subagent / workflow conversations
+  --poll-ms <N>                      Catalog refresh interval in ms (default: 3000)
+  --dangerously-skip-permissions     Pass --dangerously-skip-permissions to child agy sessions
+  --no-dangerously-skip-permissions  Disable --dangerously-skip-permissions even if set in config
+  --config <path>                    Override config file (default: ~/.config/agy-cc/config.json)
+  --agy-bin <path>                   Override agy binary (default: agy)
+  --data-dir <path>                  Override AGY data dir (default: ~/.gemini/antigravity-cli)
+  -h, --help                         Show this help
+
+Config (~/.config/agy-cc/config.json):
+  { "dangerouslySkipPermissions": true, "agyArgs": [], "groupMode": "flat" }
 
 Keybindings:
   Alt+← / Alt+→          Switch focus / step layout (List ↔ Split ↔ Fullscreen PTY)
@@ -35,21 +97,54 @@ Keybindings:
   Sidebar: ↑↓/jk Move · Enter/→ Attach · / Filter · g Group · n New · x Stop PTY · r Refresh · q Quit
 `;
 
-export function parseCliArgs(argv: string[]): AppOptions | { help: true } {
+export function parseCliArgs(
+  argv: string[],
+  configPathOverride?: string
+): AppOptions | { help: true } {
+  // Pre-scan for --config and --help before applying config defaults
+  let configPath =
+    configPathOverride ?? process.env.AGY_CC_CONFIG ?? defaultConfigPath();
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--") break;
+    if (arg === "-h" || arg === "--help") {
+      return { help: true };
+    }
+    if (arg === "--config" && argv[i + 1]) {
+      configPath = argv[++i]!;
+    } else if (arg.startsWith("--config=")) {
+      configPath = arg.slice("--config=".length);
+    }
+  }
+
+  const cfg = loadUserConfig(configPath);
+  const agyArgs: string[] = [...(cfg.agyArgs ?? [])];
+  if (cfg.dangerouslySkipPermissions && !agyArgs.includes(SKIP_PERMISSIONS_FLAG)) {
+    agyArgs.unshift(SKIP_PERMISSIONS_FLAG);
+  }
+
   const opts: AppOptions = {
     agyDataDir: defaultAgyDataDir(),
     cwdMapPath: defaultCwdMapPath(),
-    agyBin: process.env.AGY_BIN || "agy",
-    groupMode: "flat",
-    sidebarWidth: 46,
-    showAll: false,
-    pollIntervalMs: 3000,
+    agyBin: process.env.AGY_BIN || cfg.agyBin || "agy",
+    agyArgs,
+    groupMode: cfg.groupMode ?? "flat",
+    sidebarWidth: Math.max(28, cfg.sidebarWidth ?? 46),
+    showAll: cfg.showAll ?? false,
+    pollIntervalMs: Math.max(500, cfg.pollIntervalMs ?? 3000),
   };
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
-    if (arg === "-h" || arg === "--help") {
-      return { help: true };
+    if (arg === "--") {
+      for (const extra of argv.slice(i + 1)) {
+        if (!opts.agyArgs.includes(extra)) opts.agyArgs.push(extra);
+      }
+      break;
+    } else if (arg === "--config" && argv[i + 1]) {
+      i++;
+    } else if (arg.startsWith("--config=")) {
+      // handled above
     } else if (arg === "--list") {
       opts.listOnly = true;
     } else if (arg === "--json") {
@@ -60,6 +155,12 @@ export function parseCliArgs(argv: string[]): AppOptions | { help: true } {
       opts.groupMode = "flat";
     } else if (arg === "--all") {
       opts.showAll = true;
+    } else if (arg === SKIP_PERMISSIONS_FLAG) {
+      if (!opts.agyArgs.includes(SKIP_PERMISSIONS_FLAG)) {
+        opts.agyArgs.unshift(SKIP_PERMISSIONS_FLAG);
+      }
+    } else if (arg === "--no-dangerously-skip-permissions") {
+      opts.agyArgs = opts.agyArgs.filter((a) => a !== SKIP_PERMISSIONS_FLAG);
     } else if (arg === "--open" && argv[i + 1]) {
       opts.openPrefix = argv[++i];
     } else if (arg.startsWith("--open=")) {

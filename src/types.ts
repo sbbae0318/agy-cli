@@ -63,6 +63,7 @@ export interface AppOptions {
   agyDataDir: string;
   cwdMapPath: string;
   agyBin: string;
+  agyArgs: string[];
   groupMode: GroupMode;
   sidebarWidth: number;
   showAll: boolean;

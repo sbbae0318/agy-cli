@@ -71,6 +71,12 @@ agy-cc --grouped
 # Immediately open a specific conversation by ID prefix
 agy-cc --open a1b2c3d4
 
+# Launch child agy sessions with --dangerously-skip-permissions
+agy-cc --dangerously-skip-permissions
+
+# Pass arbitrary extra flags through to child agy sessions
+agy-cc -- --mode auto --effort high
+
 # Customize initial sidebar width
 agy-cc --sidebar-width 50
 
@@ -78,6 +84,21 @@ agy-cc --sidebar-width 50
 agy-cc --list
 agy-cc --json
 ```
+
+### Configuration File (`~/.config/agy-cc/config.json`)
+
+Set persistent defaults in `~/.config/agy-cc/config.json` (or override via `--config <path>` / `AGY_CC_CONFIG`):
+
+```json
+{
+  "dangerouslySkipPermissions": true,
+  "agyArgs": [],
+  "groupMode": "flat",
+  "sidebarWidth": 46
+}
+```
+
+When `dangerouslySkipPermissions` is enabled, the bottom status bar shows `[skip-perms]`. You can temporarily disable it for a single run with `agy-cc --no-dangerously-skip-permissions`.
 
 ## Keybindings
 

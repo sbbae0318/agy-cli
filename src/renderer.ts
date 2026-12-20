@@ -130,6 +130,7 @@ export interface RenderState {
   livePtys: Map<string, PtySession>;
   filterQuery: string;
   showAll: boolean;
+  skipPermissions: boolean;
   statusMessage: string;
   spinnerFrame: number;
   /** New session workspace picker overlay */
@@ -537,9 +538,10 @@ function buildFooterLine(state: RenderState): string {
   }
 
   const activeRec = state.items.find((i) => i.session?.id === state.activeSessionId)?.session;
+  const permsBadge = state.skipPermissions ? "[skip-perms] " : "";
   const rawRight = activeRec
-    ? ` ${activeRec.folder} · ${truncateDisplay(activeRec.title, 28)} `
-    : ` ${state.showAll ? "ALL" : "INTERACTIVE"} `;
+    ? ` ${permsBadge}${activeRec.folder} · ${truncateDisplay(activeRec.title, 28)} `
+    : ` ${permsBadge}${state.showAll ? "ALL" : "INTERACTIVE"} `;
 
   const maxRightW = Math.max(0, Math.floor(w * 0.45));
   const right = truncateDisplay(rawRight, maxRightW);
