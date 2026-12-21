@@ -1,18 +1,26 @@
-import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { DaemonClient, ensureDaemonRunning } from "./daemon-client.ts";
+import {
+  RemotePtyProxy,
+  type DaemonStatePayload,
+  type DaemonWebInfo,
+  type PtyFrameData,
+} from "./daemon-protocol.ts";
 import { parseInputChunk, translateSgrMouse, type KeyEvent } from "./input.ts";
 import { PtySession } from "./pty-session.ts";
 import {
+  computeFooterButtons,
   computeLayout,
+  computeModalMetrics,
   ScreenRenderer,
+  type FooterButtonAction,
   type LayoutMetrics,
 } from "./renderer.ts";
 import {
   buildSidebarItems,
-  collectKnownWorkspaces,
   filterSessions,
   folderLabel,
+  isSessionRunning,
   loadSessionCatalog,
   loadUiState,
   saveUiState,
@@ -20,28 +28,56 @@ import {
 } from "./store.ts";
 import {
   DEFAULT_SIDEBAR_WIDTH,
+  NARROW_BREAKPOINT_COLS,
   type AppOptions,
   type FocusTarget,
   type GroupMode,
   type LayoutMode,
+  type PtyRenderView,
   type SessionRecord,
   type SidebarItem,
 } from "./types.ts";
+import { truncateDisplay } from "./unicode.ts";
+import {
+  buildPickerCandidates,
+  collectWorkspaceEntries,
+  computeTabCompletion,
+  deleteLastPathSegment,
+  ensureLaunchDirectory,
+  expandUserPath,
+  formatTildePath,
+  normalizeDirPath,
+  recordRecentDir,
+  type KnownWorkspaceEntry,
+  type PickerCandidate,
+} from "./workspace-picker.ts";
 
 export class CommandCenterApp {
   private opts: AppOptions;
   private renderer = new ScreenRenderer();
 
+  // Daemon client (null in --no-daemon standalone mode)
+  private daemonClient: DaemonClient | null = null;
+  private daemonWebInfo: DaemonWebInfo | null = null;
+  private remotePtys = new Map<string, RemotePtyProxy>();
+  private initialDaemonStateResolved = false;
+  private resolveInitialState: (() => void) | null = null;
+
+  // Local standalone state (used only when --no-daemon)
+  private localPtys = new Map<string, PtySession>();
+
   private catalog: SessionRecord[] = [];
   private tempSessions: SessionRecord[] = [];
   private items: SidebarItem[] = [];
   private collapsedGroups = new Set<string>();
-  private livePtys = new Map<string, PtySession>();
 
   private layoutMode: LayoutMode = "split";
   private focus: FocusTarget = "sidebar";
   private groupMode: GroupMode;
   private showAll: boolean;
+  private showArchived: boolean;
+  private archivedSet: Set<string>;
+  private archiveUndoStack: string[] = [];
   private filterQuery = "";
 
   private selectedIndex = 0;
@@ -51,18 +87,30 @@ export class CommandCenterApp {
   private statusClearTimer: ReturnType<typeof setTimeout> | null = null;
 
   // New session modal state
-  private allWorkspaces: string[] = [];
-  private filteredWorkspaces: string[] = [];
+  private knownWorkspaceEntries: KnownWorkspaceEntry[] = [];
+  private newSessionCandidates: PickerCandidate[] = [];
   private newSessionIndex = 0;
+  private newSessionScrollTop = 0;
   private newSessionQuery = "";
+  private newSessionCursor = 0;
+  private newSessionStatusHint = "";
+  private newSessionUserNavigated = false;
+  private newSessionBaseCwd = process.cwd();
+  private newSessionReturnFocus: "sidebar" | "pty" = "sidebar";
   private newSessionSeq = 0;
+  private tempSessionMeta = new Map<
+    string,
+    { cwd: string; createdAtMs: number; knownIdsAtLaunch: Set<string> }
+  >();
 
   // Mouse double-click & divider drag tracking
   private lastClickIdx = -1;
   private lastClickAtMs = 0;
+  private lastModalClickIdx = -1;
+  private lastModalClickAtMs = 0;
   private draggingDivider = false;
 
-  // Persisted UI state (sidebar width + per-session read timestamps)
+  // Persisted UI state (sidebar width + per-session read timestamps + recentDirs + archivedIds)
   private uiState: UiState;
   private stateSaveTimer: ReturnType<typeof setTimeout> | null = null;
   private lastActiveInputReadAtMs = 0;
@@ -74,28 +122,71 @@ export class CommandCenterApp {
   private spinnerFrame = 0;
   private running = false;
   private stdinDecoder = new TextDecoder();
+  private exitNotice = "";
 
   constructor(opts: AppOptions) {
     this.opts = opts;
     this.groupMode = opts.groupMode;
     this.showAll = opts.showAll;
+    this.showArchived = opts.showArchived ?? false;
     this.uiState = loadUiState(opts.statePath);
+    this.archivedSet = new Set(this.uiState.archivedIds ?? []);
+  }
+
+  private getLivePtys(): Map<string, PtyRenderView> {
+    return this.daemonClient ? this.remotePtys : this.localPtys;
+  }
+
+  private isNarrowTerminal(): boolean {
+    return (process.stdout.columns || 120) < NARROW_BREAKPOINT_COLS;
   }
 
   private getLayout(): LayoutMetrics {
     const cols = process.stdout.columns || 120;
     const rows = process.stdout.rows || 36;
-    return computeLayout(cols, rows, this.layoutMode, this.opts.sidebarWidth);
+    return computeLayout(cols, rows, this.layoutMode, this.opts.sidebarWidth, this.focus);
   }
 
   async start(): Promise<void> {
     if (!process.stdin.isTTY || !process.stdout.isTTY) {
-      console.error("Error: agy-cc requires an interactive TTY. Use --list or --json for non-TTY output.");
+      console.error(
+        "Error: agy-cc requires an interactive TTY. Use --list, --json, --status, or --web-only for non-TTY output."
+      );
       process.exit(1);
     }
 
+    // Connect to background daemon unless --no-daemon was requested
+    if (!this.opts.noDaemon) {
+      await ensureDaemonRunning(this.opts);
+      const initialWait = new Promise<void>((resolve) => {
+        this.resolveInitialState = resolve;
+        setTimeout(resolve, 800);
+      });
+      this.daemonClient = await DaemonClient.connect(this.opts.socketPath, {
+        onState: (payload) => this.handleDaemonState(payload),
+        onPtyFrame: (frame) => this.handleDaemonPtyFrame(frame),
+        onSessionOpened: (sessionId, focus, createdDir) =>
+          this.handleDaemonSessionOpened(sessionId, focus, createdDir),
+        onToast: (msg) => this.flashStatus(msg),
+        onError: (msg) => this.flashStatus(msg),
+        onClose: () => {
+          if (this.running) {
+            this.exitNotice = "Disconnected from agy-cc daemon.";
+            this.quit();
+          }
+        },
+      });
+      this.daemonClient.send({
+        type: "hello",
+        showAll: this.showAll,
+        agyArgs: this.opts.agyArgs,
+      });
+      await initialWait;
+    } else {
+      this.refreshCatalog();
+    }
+
     this.running = true;
-    this.refreshCatalog();
 
     // Enter alternate screen, enable raw mode, SGR button-event mouse (click/wheel/drag), bracketed paste
     process.stdin.setRawMode(true);
@@ -110,8 +201,16 @@ export class CommandCenterApp {
     process.on("SIGHUP", this.onSignal);
     process.on("uncaughtException", this.onFatalError);
 
-    // Optional --open <id-prefix>
-    if (this.opts.openPrefix) {
+    // Optional --new <dir> or --open <id-prefix> or reattach to daemon's last active PTY
+    if (this.opts.newSessionDir) {
+      const resolved = expandUserPath(this.opts.newSessionDir);
+      const ensured = ensureLaunchDirectory(resolved, true);
+      if (ensured.ok) {
+        this.launchBrandNewSession(ensured.path, ensured.created);
+      } else {
+        this.flashStatus(ensured.error);
+      }
+    } else if (this.opts.openPrefix) {
       const needle = this.opts.openPrefix.toLowerCase();
       const targetIdx = this.items.findIndex(
         (it) => it.kind === "session" && it.session!.id.toLowerCase().startsWith(needle)
@@ -122,20 +221,38 @@ export class CommandCenterApp {
       } else {
         this.flashStatus(`No session matching '${this.opts.openPrefix}'`);
       }
+    } else if (this.daemonClient && this.activeSessionId && this.remotePtys.has(this.activeSessionId)) {
+      // Automatically subscribe & display the daemon's active session on reattach!
+      const layout = this.getLayout();
+      if (layout.ptyCols > 0) {
+        this.daemonClient.send({
+          type: "subscribe-pty",
+          sessionId: this.activeSessionId,
+          cols: layout.ptyCols,
+          rows: layout.ptyRows,
+          active: false,
+        });
+      }
+      const liveCnt = this.countLivePtys();
+      if (liveCnt > 0) {
+        this.flashStatus(`Reattached to daemon (${liveCnt} live session${liveCnt === 1 ? "" : "s"})`);
+      }
     }
 
-    // Periodic catalog refresh (picks up newly created/updated AGY sessions)
-    this.pollTimer = setInterval(() => {
-      if (this.running) {
-        this.refreshCatalog();
-      }
-    }, this.opts.pollIntervalMs);
+    // Periodic catalog refresh (only needed locally in --no-daemon mode; daemon pushes updates!)
+    if (!this.daemonClient) {
+      this.pollTimer = setInterval(() => {
+        if (this.running) {
+          this.refreshCatalog();
+        }
+      }, this.opts.pollIntervalMs);
+    }
 
     // Spinner tick for working sessions
     this.spinnerTimer = setInterval(() => {
       if (!this.running) return;
       let hasWorking = false;
-      for (const pty of this.livePtys.values()) {
+      for (const pty of this.getLivePtys().values()) {
         if (pty.runState === "working" || pty.runState === "starting") {
           hasWorking = true;
           break;
@@ -143,7 +260,7 @@ export class CommandCenterApp {
       }
       if (!hasWorking) {
         for (const s of this.catalog) {
-          if (s.dbStatus === "CASCADE_RUN_STATUS_RUNNING") {
+          if (!s.archived && isSessionRunning(s)) {
             hasWorking = true;
             break;
           }
@@ -157,13 +274,120 @@ export class CommandCenterApp {
 
     this.scheduleRender();
 
-    // Keep event loop alive until quit()
     await new Promise<void>((resolve) => {
       this.resolveExit = resolve;
     });
+
+    if (this.exitNotice) {
+      process.stdout.write(this.exitNotice + "\n");
+    }
   }
 
   private resolveExit: (() => void) | null = null;
+
+  private handleDaemonState(payload: DaemonStatePayload): void {
+    const keepId = this.items[this.selectedIndex]?.session?.id;
+    this.catalog = payload.catalog;
+    this.tempSessions = payload.tempSessions;
+    this.uiState = payload.uiState;
+    this.archivedSet = new Set(payload.uiState.archivedIds ?? []);
+    this.daemonWebInfo = payload.web ?? null;
+
+    // Sync RemotePtyProxy map
+    const seenKeys = new Set<string>();
+    for (const summary of payload.ptys) {
+      seenKeys.add(summary.key);
+      const existing = this.remotePtys.get(summary.key);
+      if (existing) {
+        existing.applySummary(summary);
+      } else {
+        this.remotePtys.set(summary.key, new RemotePtyProxy(summary));
+      }
+    }
+    for (const oldKey of Array.from(this.remotePtys.keys())) {
+      if (!seenKeys.has(oldKey)) {
+        this.remotePtys.delete(oldKey);
+      }
+    }
+
+    // Reconcile activeSessionId if promoted from temp -> real UUID or stopped
+    if (!this.initialDaemonStateResolved) {
+      this.initialDaemonStateResolved = true;
+      if (payload.lastActiveSessionId && this.remotePtys.has(payload.lastActiveSessionId)) {
+        this.activeSessionId = payload.lastActiveSessionId;
+      }
+      this.rebuildItems(this.activeSessionId ?? keepId);
+      this.resolveInitialState?.();
+      this.resolveInitialState = null;
+    } else {
+      if (this.activeSessionId && !this.remotePtys.has(this.activeSessionId)) {
+        if (
+          payload.lastActiveSessionId &&
+          this.remotePtys.has(payload.lastActiveSessionId) &&
+          this.activeSessionId.startsWith("new-session-")
+        ) {
+          // Promoted temp session -> real conversation ID!
+          this.activeSessionId = payload.lastActiveSessionId;
+        } else {
+          this.activeSessionId = null;
+          if (this.focus === "pty") {
+            this.focus = "sidebar";
+            if (this.layoutMode === "pty-only") {
+              this.layoutMode = this.isNarrowTerminal() ? "list-only" : "split";
+            }
+          }
+        }
+      }
+      this.rebuildItems(keepId);
+    }
+    this.scheduleRender();
+  }
+
+  private handleDaemonPtyFrame(frame: PtyFrameData): void {
+    const proxy = this.remotePtys.get(frame.sessionId);
+    if (proxy) {
+      proxy.applyFrame(frame);
+      if (this.activeSessionId === frame.sessionId) {
+        this.scheduleRender();
+      }
+    }
+  }
+
+  private handleDaemonSessionOpened(
+    sessionId: string,
+    focusPty: boolean,
+    createdDir?: boolean
+  ): void {
+    this.activeSessionId = sessionId;
+    if (focusPty) {
+      this.focus = "pty";
+      if (this.isNarrowTerminal()) {
+        this.layoutMode = "pty-only";
+      } else if (this.layoutMode === "list-only") {
+        this.layoutMode = "split";
+      }
+    }
+    this.rebuildItems(sessionId);
+    const layout = this.getLayout();
+    if (layout.ptyCols > 0) {
+      this.daemonClient?.send({
+        type: "pty-resize",
+        sessionId,
+        cols: layout.ptyCols,
+        rows: layout.ptyRows,
+      });
+    }
+    if (createdDir) {
+      const rec =
+        this.tempSessions.find((s) => s.id === sessionId) ??
+        this.catalog.find((s) => s.id === sessionId);
+      if (rec?.cwd) {
+        this.flashStatus(`Created ${formatTildePath(rec.cwd)} & started new agy session`);
+      }
+    }
+    this.renderer.invalidate();
+    this.scheduleRender();
+  }
 
   private onSignal = (): void => {
     this.quit();
@@ -178,11 +402,13 @@ export class CommandCenterApp {
   private onResize = (): void => {
     const layout = this.getLayout();
     this.renderer.invalidate();
-    if (layout.ptyCols > 0) {
-      const activePty = this.getActivePty();
-      activePty?.resize(layout.ptyCols, layout.ptyRows);
+    if (layout.ptyCols > 0 && this.activeSessionId) {
+      this.resizeActivePty(layout.ptyCols, layout.ptyRows);
     }
     this.ensureSelectionVisible(layout);
+    if (this.focus === "new-session") {
+      this.ensureNewSessionVisible(layout);
+    }
     this.scheduleRender();
   };
 
@@ -224,16 +450,25 @@ export class CommandCenterApp {
           this.resizeSidebarBy(4);
           return;
         case "quick-prev":
-          this.quickSwitchSession(-1);
+          if (this.focus === "new-session") this.moveNewSessionSelection(-1);
+          else this.quickSwitchSession(-1);
           return;
         case "quick-next":
-          this.quickSwitchSession(1);
+          if (this.focus === "new-session") this.moveNewSessionSelection(1);
+          else this.quickSwitchSession(1);
           return;
         case "scroll-up":
-          this.getActivePty()?.scrollLines(6);
+          this.scrollActivePty(6);
           return;
         case "scroll-down":
-          this.getActivePty()?.scrollLines(-6);
+          this.scrollActivePty(-6);
+          return;
+        case "new-session":
+          if (this.focus === "new-session") {
+            this.closeNewSessionModal();
+          } else {
+            this.openNewSessionModal();
+          }
           return;
       }
     }
@@ -247,21 +482,19 @@ export class CommandCenterApp {
     // 3. Focus-specific routing
     if (this.focus === "pty") {
       const activePty = this.getActivePty();
-      if (activePty) {
-        if (this.activeSessionId) {
-          const now = Date.now();
-          if (now - this.lastActiveInputReadAtMs > 5000) {
-            this.lastActiveInputReadAtMs = now;
-            this.markSessionRead(this.activeSessionId, false);
-          }
+      if (activePty && this.activeSessionId) {
+        const now = Date.now();
+        if (now - this.lastActiveInputReadAtMs > 5000) {
+          this.lastActiveInputReadAtMs = now;
+          this.markSessionRead(this.activeSessionId, false);
         }
-        if (ev.kind === "paste") {
-          activePty.sendUserInput(
-            activePty.terminal.modes.bracketedPasteMode ? ev.raw : ev.text
-          );
-        } else {
-          activePty.sendUserInput(ev.raw);
-        }
+        const payload =
+          ev.kind === "paste"
+            ? activePty.isBracketedPasteMode()
+              ? ev.raw
+              : ev.text
+            : ev.raw;
+        this.sendActivePtyInput(payload);
       } else {
         this.focus = "sidebar";
         this.scheduleRender();
@@ -283,6 +516,49 @@ export class CommandCenterApp {
     this.handleSidebarKey(ev);
   }
 
+  private handleFooterButtonClick(action: FooterButtonAction): void {
+    switch (action) {
+      case "open-sidebar":
+        if (this.activeSessionId) {
+          this.markSessionRead(this.activeSessionId, false);
+        }
+        this.setActivePtyFlag(false);
+        this.focus = "sidebar";
+        this.layoutMode = this.isNarrowTerminal() ? "list-only" : "split";
+        this.onResize();
+        return;
+      case "open-pty":
+        if (this.activeSessionId && this.getActivePty()) {
+          this.focus = "pty";
+          if (this.isNarrowTerminal()) {
+            this.layoutMode = "pty-only";
+          } else if (this.layoutMode === "list-only") {
+            this.layoutMode = "split";
+          }
+          this.setActivePtyFlag(true);
+          this.onResize();
+        } else {
+          this.activateSelectedItem(true);
+        }
+        return;
+      case "quick-prev":
+        this.quickSwitchSession(-1);
+        return;
+      case "quick-next":
+        this.quickSwitchSession(1);
+        return;
+      case "new-session":
+        this.openNewSessionModal();
+        return;
+      case "hide-or-restore":
+        this.archiveOrRestoreSelectedSession();
+        return;
+      case "toggle-hidden":
+        this.toggleArchivedView();
+        return;
+    }
+  }
+
   private handleMouse(ev: Extract<KeyEvent, { kind: "mouse" }>): void {
     const layout = this.getLayout();
     const isMotion = (ev.button & 32) !== 0;
@@ -297,6 +573,25 @@ export class CommandCenterApp {
       }
       if (isMotion) {
         this.setSidebarWidth(ev.x - 1, false);
+      }
+      return;
+    }
+
+    // Footer touch/click buttons on bottom row (`ev.y === layout.rows`)
+    if (ev.button === 0 && !ev.release && ev.y === layout.rows) {
+      const buttons = computeFooterButtons({
+        layout,
+        focus: this.focus,
+        activeSessionId: this.activeSessionId,
+        showArchived: this.showArchived,
+        archivedCount: this.getArchivedCount(),
+        statusMessage: this.statusMessage,
+      });
+      for (const btn of buttons) {
+        if (ev.x >= btn.startX && ev.x <= btn.endX) {
+          this.handleFooterButtonClick(btn.action);
+          return;
+        }
       }
       return;
     }
@@ -321,6 +616,70 @@ export class CommandCenterApp {
     const inPty =
       layout.ptyCols > 0 && ev.x > layout.ptyX && ev.y <= layout.ptyRows;
 
+    // Mouse routing while New Session modal is open
+    if (this.focus === "new-session") {
+      const modal = computeModalMetrics(layout);
+      const inModal =
+        ev.x > modal.originX &&
+        ev.x <= modal.originX + modal.width &&
+        ev.y >= 1 &&
+        ev.y <= modal.height;
+
+      if (ev.button === 64 || ev.button === 65) {
+        const dir = ev.button === 64 ? -1 : 1;
+        if (inModal) {
+          this.moveNewSessionSelection(dir * 3);
+        } else if (inSidebar) {
+          this.moveSelection(dir * 3);
+        }
+        return;
+      }
+
+      if (isMotion) return;
+
+      if (ev.button === 0 && !ev.release) {
+        if (
+          inSidebar &&
+          ev.y === 1 &&
+          ev.x >= layout.sidebarCols - 3 &&
+          ev.x <= layout.sidebarCols
+        ) {
+          this.closeNewSessionModal();
+          return;
+        }
+        if (inModal) {
+          const listTopY = modal.listStartRow + 1;
+          const listEndY = listTopY + modal.listVisibleRows;
+          if (ev.y >= listTopY && ev.y < listEndY) {
+            const clickedIdx = this.newSessionScrollTop + (ev.y - listTopY);
+            if (clickedIdx >= 0 && clickedIdx < this.newSessionCandidates.length) {
+              const now = Date.now();
+              const isDouble =
+                clickedIdx === this.lastModalClickIdx && now - this.lastModalClickAtMs < 400;
+              this.lastModalClickIdx = clickedIdx;
+              this.lastModalClickAtMs = now;
+              this.newSessionIndex = clickedIdx;
+              this.newSessionUserNavigated = true;
+              if (isDouble) {
+                this.confirmNewSessionSelection();
+              } else {
+                this.scheduleRender();
+              }
+            }
+          }
+          return;
+        }
+        if (inSidebar) {
+          this.focus = "sidebar";
+          this.renderer.invalidate();
+        } else {
+          return;
+        }
+      } else {
+        return;
+      }
+    }
+
     // Mouse wheel up (64) / down (65)
     if (ev.button === 64 || ev.button === 65) {
       const dir = ev.button === 64 ? -1 : 1;
@@ -329,24 +688,23 @@ export class CommandCenterApp {
       } else if (inPty) {
         const pty = this.getActivePty();
         if (pty) {
-          if (pty.terminal.modes.mouseTrackingMode !== "none") {
-            pty.writeRaw(
+          if (pty.getMouseTrackingMode() !== "none") {
+            this.sendActivePtyRaw(
               translateSgrMouse(ev.button, ev.x, ev.y, ev.release, layout.ptyX, layout.ptyY)
             );
           } else {
-            pty.scrollLines(-dir * 3);
+            this.scrollActivePty(-dir * 3);
           }
         }
       }
       return;
     }
 
-    // Ignore pure motion outside divider unless child PTY wants mouse tracking
     if (isMotion) {
       if (inPty && this.focus === "pty") {
         const pty = this.getActivePty();
-        if (pty && pty.terminal.modes.mouseTrackingMode !== "none") {
-          pty.writeRaw(
+        if (pty && pty.getMouseTrackingMode() !== "none") {
+          this.sendActivePtyRaw(
             translateSgrMouse(ev.button, ev.x, ev.y, ev.release, layout.ptyX, layout.ptyY)
           );
         }
@@ -357,13 +715,21 @@ export class CommandCenterApp {
     // Left click press (button === 0 && !release)
     if (ev.button === 0 && !ev.release) {
       if (inSidebar) {
+        // Click [+] button on sidebar header row 1 to open New Session modal
+        if (
+          ev.y === 1 &&
+          ev.x >= layout.sidebarCols - 3 &&
+          ev.x <= layout.sidebarCols
+        ) {
+          this.openNewSessionModal();
+          return;
+        }
         if (this.focus === "pty" && this.activeSessionId) {
           this.markSessionRead(this.activeSessionId, false);
         }
-        if (this.focus === "pty" || this.focus === "new-session") {
+        if (this.focus === "pty") {
           this.focus = "sidebar";
         }
-        // Header is rows 1..2 (1-based), body starts at row 3
         if (ev.y >= 3) {
           const clickedIdx = this.scrollTop + (ev.y - 3);
           if (clickedIdx >= 0 && clickedIdx < this.items.length) {
@@ -376,6 +742,9 @@ export class CommandCenterApp {
             const item = this.items[clickedIdx]!;
             if (item.kind === "group-header") {
               this.toggleGroupCollapse(item.groupName!);
+            } else if (layout.isNarrow) {
+              // Mobile/narrow UX: single tap immediately opens fullscreen PTY!
+              this.openSelectedSession(true);
             } else if (isDouble || item.session!.id === this.activeSessionId) {
               this.openSelectedSession(true);
             } else {
@@ -389,14 +758,14 @@ export class CommandCenterApp {
 
       if (inPty) {
         const pty = this.getActivePty();
-        if (pty && this.focus !== "new-session") {
+        if (pty) {
           this.focus = "pty";
-          pty.setActive(true);
+          this.setActivePtyFlag(true);
           if (this.activeSessionId) {
             this.markSessionRead(this.activeSessionId, false);
           }
-          if (pty.terminal.modes.mouseTrackingMode !== "none") {
-            pty.writeRaw(
+          if (pty.getMouseTrackingMode() !== "none") {
+            this.sendActivePtyRaw(
               translateSgrMouse(ev.button, ev.x, ev.y, ev.release, layout.ptyX, layout.ptyY)
             );
           }
@@ -405,10 +774,9 @@ export class CommandCenterApp {
         return;
       }
     } else if (inPty && this.focus === "pty") {
-      // Forward drag/release/other buttons when child wants mouse events
       const pty = this.getActivePty();
-      if (pty && pty.terminal.modes.mouseTrackingMode !== "none") {
-        pty.writeRaw(
+      if (pty && pty.getMouseTrackingMode() !== "none") {
+        this.sendActivePtyRaw(
           translateSgrMouse(ev.button, ev.x, ev.y, ev.release, layout.ptyX, layout.ptyY)
         );
       }
@@ -456,10 +824,22 @@ export class CommandCenterApp {
             this.filterQuery = "";
             this.rebuildItems();
             this.scheduleRender();
+          } else if (this.showArchived) {
+            this.showArchived = false;
+            this.rebuildItems();
+            this.flashStatus("Showing active sessions");
           } else if (this.getActivePty()) {
             this.focus = "pty";
-            this.scheduleRender();
+            if (this.isNarrowTerminal()) {
+              this.layoutMode = "pty-only";
+              this.onResize();
+            } else {
+              this.scheduleRender();
+            }
           }
+          return;
+        case "delete":
+          this.archiveOrRestoreSelectedSession();
           return;
         case "tab":
           if (this.getActivePty()) {
@@ -484,16 +864,38 @@ export class CommandCenterApp {
     } else if (ch === "g") {
       this.groupMode = this.groupMode === "flat" ? "grouped" : "flat";
       this.rebuildItems();
-      this.flashStatus(`Sidebar: ${this.groupMode === "grouped" ? "Grouped by project" : "Flat aligned"}`);
+      this.flashStatus(
+        `Sidebar: ${this.groupMode === "grouped" ? "Grouped by project" : "Flat aligned"}`
+      );
     } else if (ch === "a") {
       this.showAll = !this.showAll;
-      this.refreshCatalog();
-      this.flashStatus(this.showAll ? "Showing all sessions (incl. subagents)" : "Showing interactive sessions");
+      if (this.daemonClient) {
+        this.daemonClient.send({ type: "set-show-all", showAll: this.showAll });
+      } else {
+        this.refreshCatalog();
+      }
+      this.flashStatus(
+        this.showAll ? "Showing all sessions (incl. subagents)" : "Showing interactive sessions"
+      );
     } else if (ch === "r" || ch === "R") {
-      this.refreshCatalog();
+      if (this.daemonClient) {
+        this.daemonClient.send({ type: "refresh-catalog" });
+      } else {
+        this.refreshCatalog();
+      }
       this.flashStatus("Refreshed session catalog");
     } else if (ch === "n") {
       this.openNewSessionModal();
+    } else if (ch === "d") {
+      this.archiveOrRestoreSelectedSession();
+    } else if (ch === "u") {
+      if (this.showArchived) {
+        this.archiveOrRestoreSelectedSession();
+      } else {
+        this.undoLastArchive();
+      }
+    } else if (ch === "h" || ch === "H") {
+      this.toggleArchivedView();
     } else if (ch === "x" || ch === "K") {
       this.stopSelectedPty();
     } else if (ch === "[" || ch === "<") {
@@ -554,98 +956,297 @@ export class CommandCenterApp {
   }
 
   private openNewSessionModal(): void {
-    this.allWorkspaces = collectKnownWorkspaces(this.catalog, this.opts.agyDataDir);
+    this.newSessionReturnFocus =
+      this.focus === "pty" && this.getActivePty() ? "pty" : "sidebar";
+    if (this.focus === "pty") {
+      this.setActivePtyFlag(false);
+    }
+    this.newSessionBaseCwd = process.cwd();
+    const selectedCwd = this.items[this.selectedIndex]?.session?.cwd;
+    this.knownWorkspaceEntries = collectWorkspaceEntries({
+      sessions: [...this.tempSessions, ...this.catalog],
+      recentDirs: this.uiState.recentDirs,
+      selectedSessionCwd: selectedCwd,
+      baseCwd: this.newSessionBaseCwd,
+      agyDataDir: this.opts.agyDataDir,
+    });
     this.newSessionQuery = "";
-    this.filteredWorkspaces = [...this.allWorkspaces];
+    this.newSessionCursor = 0;
     this.newSessionIndex = 0;
+    this.newSessionScrollTop = 0;
+    this.newSessionUserNavigated = false;
     this.focus = "new-session";
+    this.updateNewSessionCandidates(true);
+  }
+
+  private closeNewSessionModal(): void {
+    const target =
+      this.newSessionReturnFocus === "pty" && this.getActivePty()
+        ? "pty"
+        : "sidebar";
+    this.focus = target;
+    if (target === "pty") {
+      this.setActivePtyFlag(true);
+      if (this.isNarrowTerminal()) {
+        this.layoutMode = "pty-only";
+      }
+    } else if (this.isNarrowTerminal()) {
+      this.layoutMode = "list-only";
+    }
+    this.renderer.invalidate();
     this.scheduleRender();
   }
 
   private handleNewSessionKey(ev: KeyEvent): void {
+    const chars = Array.from(this.newSessionQuery);
+    this.newSessionCursor = Math.max(0, Math.min(this.newSessionCursor, chars.length));
+
     if (ev.kind === "special") {
-      if (ev.name === "escape") {
-        this.focus = "sidebar";
-        this.scheduleRender();
-        return;
-      }
-      if (ev.name === "up") {
-        this.newSessionIndex = Math.max(0, this.newSessionIndex - 1);
-        this.scheduleRender();
-        return;
-      }
-      if (ev.name === "down") {
-        this.newSessionIndex = Math.min(
-          Math.max(0, this.filteredWorkspaces.length - 1),
-          this.newSessionIndex + 1
-        );
-        this.scheduleRender();
-        return;
-      }
-      if (ev.name === "backspace") {
-        const chars = Array.from(this.newSessionQuery);
-        chars.pop();
-        this.newSessionQuery = chars.join("");
-        this.updateNewSessionFilter();
-        return;
-      }
-      if (ev.name === "enter") {
-        const chosen =
-          this.filteredWorkspaces[this.newSessionIndex] ??
-          this.resolveTypedDir(this.newSessionQuery);
-        if (!chosen || !existsSync(chosen)) {
-          this.flashStatus(`Directory not found: ${chosen || "(empty)"}`);
+      switch (ev.name) {
+        case "escape":
+          this.closeNewSessionModal();
+          return;
+        case "up":
+          this.moveNewSessionSelection(-1);
+          return;
+        case "down":
+          this.moveNewSessionSelection(1);
+          return;
+        case "pgup": {
+          const step = Math.max(1, computeModalMetrics(this.getLayout()).listVisibleRows - 2);
+          this.moveNewSessionSelection(-step);
           return;
         }
-        this.launchBrandNewSession(chosen);
-        return;
+        case "pgdn": {
+          const step = Math.max(1, computeModalMetrics(this.getLayout()).listVisibleRows - 2);
+          this.moveNewSessionSelection(step);
+          return;
+        }
+        case "left":
+          if (this.newSessionCursor > 0) {
+            this.newSessionCursor--;
+            this.scheduleRender();
+          }
+          return;
+        case "right":
+          if (this.newSessionCursor < chars.length) {
+            this.newSessionCursor++;
+            this.scheduleRender();
+          }
+          return;
+        case "home":
+          this.newSessionCursor = 0;
+          this.scheduleRender();
+          return;
+        case "end":
+          this.newSessionCursor = chars.length;
+          this.scheduleRender();
+          return;
+        case "backspace":
+          if (this.newSessionCursor > 0) {
+            chars.splice(this.newSessionCursor - 1, 1);
+            this.newSessionCursor--;
+            this.newSessionQuery = chars.join("");
+            this.newSessionUserNavigated = false;
+            this.updateNewSessionCandidates(true);
+          }
+          return;
+        case "delete":
+          if (this.newSessionCursor < chars.length) {
+            chars.splice(this.newSessionCursor, 1);
+            this.newSessionQuery = chars.join("");
+            this.newSessionUserNavigated = false;
+            this.updateNewSessionCandidates(true);
+          }
+          return;
+        case "tab": {
+          const completed = computeTabCompletion({
+            query: this.newSessionQuery,
+            candidates: this.newSessionCandidates,
+            selectedIndex: this.newSessionIndex,
+            userNavigated: this.newSessionUserNavigated,
+            baseCwd: this.newSessionBaseCwd,
+          });
+          if (completed !== null) {
+            this.newSessionQuery = completed;
+            this.newSessionCursor = Array.from(completed).length;
+            this.newSessionUserNavigated = false;
+            this.updateNewSessionCandidates(true);
+          }
+          return;
+        }
+        case "enter":
+          this.confirmNewSessionSelection();
+          return;
       }
       return;
     }
 
     if (ev.kind === "paste") {
-      this.newSessionQuery += ev.text.replace(/[\r\n]/g, "");
-      this.updateNewSessionFilter();
+      const clean = ev.text.replace(/[\r\n]/g, "");
+      if (clean) {
+        const insertChars = Array.from(clean);
+        chars.splice(this.newSessionCursor, 0, ...insertChars);
+        this.newSessionCursor += insertChars.length;
+        this.newSessionQuery = chars.join("");
+        this.newSessionUserNavigated = false;
+        this.updateNewSessionCandidates(true);
+      }
       return;
     }
 
-    if (ev.kind === "raw" && ev.raw >= " " && !ev.raw.startsWith("\x1b")) {
-      this.newSessionQuery += ev.raw;
-      this.updateNewSessionFilter();
+    if (ev.kind !== "raw") return;
+    const raw = ev.raw;
+
+    if (raw === "\x03") {
+      this.closeNewSessionModal();
+    } else if (raw === "\x01") {
+      this.newSessionCursor = 0;
+      this.scheduleRender();
+    } else if (raw === "\x05") {
+      this.newSessionCursor = chars.length;
+      this.scheduleRender();
+    } else if (raw === "\x15") {
+      this.newSessionQuery = "";
+      this.newSessionCursor = 0;
+      this.newSessionUserNavigated = false;
+      this.updateNewSessionCandidates(true);
+    } else if (raw === "\x17" || raw === "\x1b\x7f" || raw === "\x1b\x08") {
+      const before = chars.slice(0, this.newSessionCursor).join("");
+      const after = chars.slice(this.newSessionCursor).join("");
+      const shortened = deleteLastPathSegment(before);
+      this.newSessionQuery = shortened + after;
+      this.newSessionCursor = Array.from(shortened).length;
+      this.newSessionUserNavigated = false;
+      this.updateNewSessionCandidates(true);
+    } else if (raw >= " " && !raw.startsWith("\x1b")) {
+      const insertChars = Array.from(raw);
+      chars.splice(this.newSessionCursor, 0, ...insertChars);
+      this.newSessionCursor += insertChars.length;
+      this.newSessionQuery = chars.join("");
+      this.newSessionUserNavigated = false;
+      this.updateNewSessionCandidates(true);
     }
   }
 
-  private resolveTypedDir(raw: string): string {
-    const trimmed = raw.trim();
-    if (!trimmed) return process.cwd();
-    if (trimmed === "~") return homedir();
-    if (trimmed.startsWith("~/")) return join(homedir(), trimmed.slice(2));
-    return trimmed;
-  }
-
-  private updateNewSessionFilter(): void {
-    const q = this.newSessionQuery.trim().toLowerCase();
-    this.filteredWorkspaces = q
-      ? this.allWorkspaces.filter((w) => w.toLowerCase().includes(q))
-      : [...this.allWorkspaces];
-    this.newSessionIndex = Math.min(
-      this.newSessionIndex,
-      Math.max(0, this.filteredWorkspaces.length - 1)
+  private moveNewSessionSelection(delta: number): void {
+    if (this.newSessionCandidates.length === 0) return;
+    this.newSessionIndex = Math.max(
+      0,
+      Math.min(this.newSessionCandidates.length - 1, this.newSessionIndex + delta)
     );
+    this.newSessionUserNavigated = true;
+    this.ensureNewSessionVisible(this.getLayout());
     this.scheduleRender();
   }
 
-  private launchBrandNewSession(cwd: string): void {
+  private ensureNewSessionVisible(layout: LayoutMetrics): void {
+    const visible = Math.max(1, computeModalMetrics(layout).listVisibleRows);
+    if (this.newSessionIndex < this.newSessionScrollTop) {
+      this.newSessionScrollTop = this.newSessionIndex;
+    } else if (this.newSessionIndex >= this.newSessionScrollTop + visible) {
+      this.newSessionScrollTop = this.newSessionIndex - visible + 1;
+    }
+    const maxScroll = Math.max(0, this.newSessionCandidates.length - visible);
+    this.newSessionScrollTop = Math.max(0, Math.min(this.newSessionScrollTop, maxScroll));
+  }
+
+  private updateNewSessionCandidates(resetSelection = false): void {
+    const res = buildPickerCandidates({
+      query: this.newSessionQuery,
+      knownWorkspaces: this.knownWorkspaceEntries,
+      baseCwd: this.newSessionBaseCwd,
+    });
+    this.newSessionCandidates = res.candidates;
+    this.newSessionStatusHint = res.statusHint;
+    if (resetSelection) {
+      this.newSessionIndex = 0;
+      this.newSessionScrollTop = 0;
+    } else {
+      this.newSessionIndex = Math.max(
+        0,
+        Math.min(this.newSessionIndex, Math.max(0, this.newSessionCandidates.length - 1))
+      );
+      this.ensureNewSessionVisible(this.getLayout());
+    }
+    this.scheduleRender();
+  }
+
+  private confirmNewSessionSelection(): void {
+    const selected = this.newSessionCandidates[this.newSessionIndex];
+    if (selected) {
+      const allowCreate = selected.kind === "create-dir";
+      const ensured = ensureLaunchDirectory(selected.path, allowCreate);
+      if (!ensured.ok) {
+        this.flashStatus(ensured.error);
+        return;
+      }
+      this.launchBrandNewSession(ensured.path, ensured.created);
+      return;
+    }
+
+    const trimmed = this.newSessionQuery.trim();
+    if (trimmed) {
+      const resolved = expandUserPath(trimmed, this.newSessionBaseCwd);
+      const ensured = ensureLaunchDirectory(resolved, false);
+      if (ensured.ok) {
+        this.launchBrandNewSession(ensured.path, false);
+        return;
+      }
+    }
+    this.flashStatus("No matching directory — type /path, ~/path, or ./dir to create");
+  }
+
+  private launchBrandNewSession(cwd: string, createdDir = false): void {
+    const normCwd = normalizeDirPath(cwd);
+    if (this.showArchived) {
+      this.showArchived = false;
+    }
+
+    const isNarrow = this.isNarrowTerminal();
+    if (isNarrow) {
+      this.layoutMode = "pty-only";
+    } else if (this.layoutMode === "list-only") {
+      this.layoutMode = "split";
+    }
+    this.focus = "pty";
+
+    const layout = this.getLayout();
+    const ptyCols = layout.ptyCols > 0 ? layout.ptyCols : layout.cols;
+    const ptyRows = layout.ptyRows;
+
+    if (this.daemonClient) {
+      this.daemonClient.send({
+        type: "new-session",
+        cwd: normCwd,
+        cols: ptyCols,
+        rows: ptyRows,
+        createdDir,
+      });
+      const prettyPath = formatTildePath(normCwd);
+      this.flashStatus(
+        createdDir
+          ? `Created ${prettyPath} & started new agy session`
+          : `Started new agy session in ${prettyPath}`
+      );
+      return;
+    }
+
+    // Standalone local mode
     this.newSessionSeq += 1;
     const tempId = `new-session-${this.newSessionSeq}`;
-    const folder = folderLabel(cwd);
+    const folder = folderLabel(normCwd);
     const now = Date.now();
+
+    this.uiState.recentDirs = recordRecentDir(this.uiState.recentDirs, normCwd);
+    this.scheduleStateSave();
+
     const rec: SessionRecord = {
       id: tempId,
       rawTitle: `New session #${this.newSessionSeq}`,
       title: `New session #${this.newSessionSeq}`,
       preview: "",
-      cwd,
+      cwd: normCwd,
       folder,
       updatedAtMs: now,
       lastReplyAtMs: 0,
@@ -657,39 +1258,69 @@ export class CommandCenterApp {
       markedUnread: false,
       dbStatus: "",
       notFullyIdle: false,
+      activeSubagentCount: 0,
       isInteractive: true,
       isNewTemp: true,
     };
     this.tempSessions.unshift(rec);
-    this.rebuildItems(tempId);
+    this.tempSessionMeta.set(tempId, {
+      cwd: normCwd,
+      createdAtMs: now,
+      knownIdsAtLaunch: new Set(this.catalog.map((s) => s.id)),
+    });
 
-    const layout = this.getLayout();
-    const ptyCols = layout.ptyCols > 0 ? layout.ptyCols : Math.max(40, layout.cols - 36);
-    const ptyRows = layout.ptyRows;
+    this.rebuildItems(tempId);
 
     const pty = new PtySession({
       key: tempId,
       command: [this.opts.agyBin, ...this.opts.agyArgs],
-      cwd,
+      cwd: normCwd,
       cols: ptyCols,
       rows: ptyRows,
       onUpdate: () => this.scheduleRender(),
       onExit: () => this.scheduleRender(),
     });
-    this.livePtys.set(tempId, pty);
+    this.localPtys.set(tempId, pty);
     this.attachToSession(tempId, true);
-    this.flashStatus(`Started new agy session in ${folder}`);
+    const prettyPath = formatTildePath(normCwd);
+    this.flashStatus(
+      createdDir
+        ? `Created ${prettyPath} & started new agy session`
+        : `Started new agy session in ${prettyPath}`
+    );
   }
 
   private navigateLeft(): void {
-    if (this.focus === "new-session" || this.focus === "filter") {
+    if (this.focus === "new-session") {
+      if (this.isNarrowTerminal()) {
+        this.layoutMode = "list-only";
+      } else if (this.layoutMode === "pty-only") {
+        this.layoutMode = "split";
+      }
+      this.focus = "sidebar";
+      this.onResize();
+      return;
+    }
+    if (this.focus === "filter") {
       this.focus = "sidebar";
       this.scheduleRender();
       return;
     }
 
+    if (this.isNarrowTerminal()) {
+      if (this.focus === "pty" || this.layoutMode === "pty-only") {
+        if (this.activeSessionId) {
+          this.markSessionRead(this.activeSessionId, false);
+        }
+        this.setActivePtyFlag(false);
+        this.layoutMode = "list-only";
+        this.focus = "sidebar";
+        this.onResize();
+      }
+      return;
+    }
+
     if (this.layoutMode === "pty-only") {
-      // Step back from fullscreen PTY -> split with sidebar focused
       this.layoutMode = "split";
       this.focus = "sidebar";
       this.onResize();
@@ -700,11 +1331,10 @@ export class CommandCenterApp {
       if (this.activeSessionId) {
         this.markSessionRead(this.activeSessionId, false);
       }
-      this.getActivePty()?.setActive(false);
+      this.setActivePtyFlag(false);
       this.focus = "sidebar";
       this.scheduleRender();
     } else if (this.layoutMode === "split") {
-      // Already in sidebar in split mode -> step to list-only for wide overview
       this.layoutMode = "list-only";
       this.onResize();
     }
@@ -715,12 +1345,24 @@ export class CommandCenterApp {
       return;
     }
 
+    if (this.isNarrowTerminal()) {
+      if (this.getActivePty()) {
+        this.layoutMode = "pty-only";
+        this.focus = "pty";
+        this.setActivePtyFlag(true);
+        this.onResize();
+      } else {
+        this.activateSelectedItem(true);
+      }
+      return;
+    }
+
     if (this.layoutMode === "list-only") {
       this.layoutMode = "split";
       this.onResize();
       if (this.getActivePty()) {
         this.focus = "pty";
-        this.getActivePty()?.setActive(true);
+        this.setActivePtyFlag(true);
       } else {
         this.activateSelectedItem(true);
       }
@@ -730,26 +1372,36 @@ export class CommandCenterApp {
     if (this.focus === "sidebar") {
       if (this.getActivePty()) {
         this.focus = "pty";
-        this.getActivePty()?.setActive(true);
+        this.setActivePtyFlag(true);
         this.scheduleRender();
       } else {
         this.activateSelectedItem(true);
       }
     } else if (this.focus === "pty" && this.layoutMode === "split") {
-      // Already in PTY in split mode -> step to fullscreen PTY
       this.layoutMode = "pty-only";
       this.onResize();
     }
   }
 
   private toggleSidebar(): void {
+    if (this.isNarrowTerminal()) {
+      if (this.focus === "pty" || this.layoutMode === "pty-only") {
+        this.navigateLeft();
+      } else if (this.getActivePty()) {
+        this.navigateRight();
+      } else {
+        this.flashStatus("Open a session first");
+      }
+      return;
+    }
+
     if (this.layoutMode === "pty-only") {
       this.layoutMode = "split";
       this.onResize();
     } else if (this.getActivePty()) {
       this.layoutMode = "pty-only";
       this.focus = "pty";
-      this.getActivePty()?.setActive(true);
+      this.setActivePtyFlag(true);
       this.onResize();
     } else {
       this.flashStatus("Open a session first before hiding sidebar");
@@ -791,19 +1443,42 @@ export class CommandCenterApp {
     if (!item || item.kind !== "session" || !item.session) return;
     const session = item.session;
 
-    if (this.layoutMode === "list-only" && focusPty) {
-      this.layoutMode = "split";
+    const isNarrow = this.isNarrowTerminal();
+    if (focusPty) {
+      if (isNarrow) {
+        this.layoutMode = "pty-only";
+      } else if (this.layoutMode === "list-only") {
+        this.layoutMode = "split";
+      }
+      this.focus = "pty";
     }
 
     const layout = this.getLayout();
-    const ptyCols = layout.ptyCols > 0 ? layout.ptyCols : Math.max(40, layout.cols - 36);
+    const ptyCols = layout.ptyCols > 0 ? layout.ptyCols : layout.cols;
     const ptyRows = layout.ptyRows;
 
-    let pty = this.livePtys.get(session.id);
+    if (this.daemonClient) {
+      if (this.activeSessionId && this.activeSessionId !== session.id) {
+        this.markSessionRead(this.activeSessionId, false);
+      }
+      this.activeSessionId = session.id;
+      this.daemonClient.send({
+        type: "open-session",
+        sessionId: session.id,
+        cols: ptyCols,
+        rows: ptyRows,
+        focus: focusPty,
+      });
+      this.renderer.invalidate();
+      this.scheduleRender();
+      return;
+    }
+
+    let pty = this.localPtys.get(session.id);
     if (!pty || pty.runState === "exited") {
       if (pty) {
         pty.dispose();
-        this.livePtys.delete(session.id);
+        this.localPtys.delete(session.id);
       }
       const cmd = session.isNewTemp
         ? [this.opts.agyBin, ...this.opts.agyArgs]
@@ -817,7 +1492,7 @@ export class CommandCenterApp {
         onUpdate: () => this.scheduleRender(),
         onExit: () => this.scheduleRender(),
       });
-      this.livePtys.set(session.id, pty);
+      this.localPtys.set(session.id, pty);
     } else {
       pty.resize(ptyCols, ptyRows);
     }
@@ -826,14 +1501,17 @@ export class CommandCenterApp {
   }
 
   private attachToSession(sessionId: string, focusPty: boolean): void {
-    const prev = this.getActivePty();
+    const prev = this.activeSessionId ? this.localPtys.get(this.activeSessionId) : undefined;
     if (prev && prev.key !== sessionId) {
       this.markSessionRead(prev.key, false);
       prev.setActive(false);
     }
     this.activeSessionId = sessionId;
     this.markSessionRead(sessionId, false);
-    const next = this.livePtys.get(sessionId);
+    if (focusPty) {
+      this.focus = "pty";
+    }
+    const next = this.localPtys.get(sessionId);
     if (next) {
       const layout = this.getLayout();
       if (layout.ptyCols > 0) {
@@ -841,14 +1519,64 @@ export class CommandCenterApp {
       }
       next.setActive(focusPty);
     }
-    if (focusPty) {
-      this.focus = "pty";
-    }
     this.renderer.invalidate();
     this.scheduleRender();
   }
 
+  private setActivePtyFlag(active: boolean): void {
+    if (!this.activeSessionId) return;
+    if (this.daemonClient) {
+      const layout = this.getLayout();
+      this.daemonClient.send({
+        type: "subscribe-pty",
+        sessionId: this.activeSessionId,
+        cols: layout.ptyCols > 0 ? layout.ptyCols : undefined,
+        rows: layout.ptyCols > 0 ? layout.ptyRows : undefined,
+        active,
+      });
+    } else {
+      this.localPtys.get(this.activeSessionId)?.setActive(active);
+    }
+  }
+
+  private sendActivePtyInput(data: string): void {
+    if (!this.activeSessionId) return;
+    if (this.daemonClient) {
+      this.daemonClient.send({ type: "pty-input", sessionId: this.activeSessionId, data });
+    } else {
+      this.localPtys.get(this.activeSessionId)?.sendUserInput(data);
+    }
+  }
+
+  private sendActivePtyRaw(data: string): void {
+    if (!this.activeSessionId) return;
+    if (this.daemonClient) {
+      this.daemonClient.send({ type: "pty-raw", sessionId: this.activeSessionId, data });
+    } else {
+      this.localPtys.get(this.activeSessionId)?.writeRaw(data);
+    }
+  }
+
+  private resizeActivePty(cols: number, rows: number): void {
+    if (!this.activeSessionId) return;
+    if (this.daemonClient) {
+      this.daemonClient.send({ type: "pty-resize", sessionId: this.activeSessionId, cols, rows });
+    } else {
+      this.localPtys.get(this.activeSessionId)?.resize(cols, rows);
+    }
+  }
+
+  private scrollActivePty(delta: number): void {
+    if (!this.activeSessionId) return;
+    if (this.daemonClient) {
+      this.daemonClient.send({ type: "pty-scroll", sessionId: this.activeSessionId, delta });
+    } else {
+      this.localPtys.get(this.activeSessionId)?.scrollLines(delta);
+    }
+  }
+
   private resizeSidebarBy(delta: number): void {
+    if (this.isNarrowTerminal()) return;
     if (this.layoutMode === "pty-only") {
       this.layoutMode = "split";
     }
@@ -871,12 +1599,24 @@ export class CommandCenterApp {
 
   private persistSidebarWidth(): void {
     this.uiState.sidebarWidth = this.opts.sidebarWidth;
-    this.scheduleStateSave();
+    if (this.daemonClient) {
+      this.daemonClient.send({ type: "save-sidebar-width", width: this.opts.sidebarWidth });
+    } else {
+      this.scheduleStateSave();
+    }
   }
 
   private markSessionRead(sessionId: string, triggerRender = true): void {
     const now = Date.now();
-    this.uiState.readTimes[sessionId] = now;
+    if (this.daemonClient) {
+      this.daemonClient.send({ type: "mark-read", sessionId });
+    } else {
+      const isTemp = this.tempSessionMeta.has(sessionId);
+      if (!isTemp) {
+        this.uiState.readTimes[sessionId] = now;
+        this.scheduleStateSave();
+      }
+    }
     for (const s of this.catalog) {
       if (s.id === sessionId) {
         s.lastReadAtMs = Math.max(s.lastReadAtMs, now);
@@ -889,14 +1629,13 @@ export class CommandCenterApp {
         break;
       }
     }
-    this.scheduleStateSave();
     if (triggerRender) {
       this.scheduleRender();
     }
   }
 
   private scheduleStateSave(): void {
-    if (this.stateSaveTimer) return;
+    if (this.daemonClient || this.stateSaveTimer) return;
     this.stateSaveTimer = setTimeout(() => {
       this.stateSaveTimer = null;
       saveUiState(this.opts.statePath, this.uiState);
@@ -907,27 +1646,198 @@ export class CommandCenterApp {
     const item = this.items[this.selectedIndex];
     const targetId = item?.session?.id ?? this.activeSessionId;
     if (!targetId) return;
-    const pty = this.livePtys.get(targetId);
-    if (!pty) {
+
+    if (!this.getLivePtys().has(targetId)) {
       this.flashStatus("Session has no running PTY");
       return;
     }
-    pty.dispose();
-    this.livePtys.delete(targetId);
+
     if (this.activeSessionId === targetId) {
       this.activeSessionId = null;
       if (this.focus === "pty") {
         this.focus = "sidebar";
       }
       if (this.layoutMode === "pty-only") {
-        this.layoutMode = "split";
+        this.layoutMode = this.isNarrowTerminal() ? "list-only" : "split";
       }
     }
-    // Remove temp session entry if stopped
+
+    if (this.daemonClient) {
+      this.daemonClient.send({ type: "stop-pty", sessionId: targetId });
+      this.renderer.invalidate();
+      this.flashStatus("Stopped session PTY");
+      return;
+    }
+
+    const pty = this.localPtys.get(targetId);
+    pty?.dispose();
+    this.localPtys.delete(targetId);
     this.tempSessions = this.tempSessions.filter((s) => s.id !== targetId);
+    this.tempSessionMeta.delete(targetId);
     this.rebuildItems();
     this.renderer.invalidate();
     this.flashStatus("Stopped session PTY");
+  }
+
+  private getArchivedCount(): number {
+    let count = 0;
+    for (const s of this.catalog) {
+      if (s.archived) count++;
+    }
+    return count;
+  }
+
+  private countLivePtys(): number {
+    let n = 0;
+    for (const pty of this.getLivePtys().values()) {
+      if (pty.isRunning()) n++;
+    }
+    return n;
+  }
+
+  private persistArchivedIds(): void {
+    this.uiState.archivedIds = Array.from(this.archivedSet);
+    this.scheduleStateSave();
+  }
+
+  private archiveOrRestoreSelectedSession(): void {
+    const item = this.items[this.selectedIndex];
+    if (!item || item.kind !== "session" || !item.session) {
+      this.flashStatus(
+        this.showArchived ? "Select a hidden session to restore" : "Select a session to hide"
+      );
+      return;
+    }
+    const session = item.session;
+
+    if (this.showArchived) {
+      if (!this.archivedSet.has(session.id)) {
+        this.flashStatus("Archived in AGY annotations (unarchive via agy)");
+        return;
+      }
+      this.archivedSet.delete(session.id);
+      this.archiveUndoStack = this.archiveUndoStack.filter((id) => id !== session.id);
+      session.archived = false;
+      if (this.daemonClient) {
+        this.daemonClient.send({ type: "unarchive-session", sessionId: session.id });
+      } else {
+        this.persistArchivedIds();
+      }
+
+      const remaining = this.getArchivedCount();
+      if (remaining === 0) {
+        this.showArchived = false;
+        this.rebuildItems(session.id);
+      } else {
+        this.rebuildItems();
+      }
+      this.renderer.invalidate();
+      this.flashStatus(`Restored "${truncateDisplay(session.title, 28)}"`);
+      return;
+    }
+
+    if (this.activeSessionId === session.id) {
+      this.activeSessionId = null;
+      if (this.focus === "pty") {
+        this.focus = "sidebar";
+      }
+      if (this.layoutMode === "pty-only") {
+        this.layoutMode = this.isNarrowTerminal() ? "list-only" : "split";
+      }
+    }
+
+    if (this.daemonClient) {
+      if (!session.isNewTemp) {
+        this.archivedSet.add(session.id);
+        session.archived = true;
+        this.archiveUndoStack.push(session.id);
+        if (this.archiveUndoStack.length > 50) this.archiveUndoStack.shift();
+      } else {
+        this.tempSessions = this.tempSessions.filter((s) => s.id !== session.id);
+      }
+      this.daemonClient.send({ type: "archive-session", sessionId: session.id });
+      this.rebuildItems();
+      this.renderer.invalidate();
+      this.flashStatus(
+        session.isNewTemp
+          ? "Closed unsaved new session"
+          : `Hidden "${truncateDisplay(session.title, 24)}" (u undo · h hidden: ${this.getArchivedCount()})`
+      );
+      return;
+    }
+
+    const pty = this.localPtys.get(session.id);
+    if (pty) {
+      pty.dispose();
+      this.localPtys.delete(session.id);
+    }
+
+    if (session.isNewTemp) {
+      this.tempSessions = this.tempSessions.filter((s) => s.id !== session.id);
+      this.tempSessionMeta.delete(session.id);
+      this.rebuildItems();
+      this.renderer.invalidate();
+      this.flashStatus("Closed unsaved new session");
+      return;
+    }
+
+    this.archivedSet.add(session.id);
+    session.archived = true;
+    this.archiveUndoStack.push(session.id);
+    if (this.archiveUndoStack.length > 50) {
+      this.archiveUndoStack.shift();
+    }
+    this.persistArchivedIds();
+    this.rebuildItems();
+    this.renderer.invalidate();
+    this.flashStatus(
+      `Hidden "${truncateDisplay(session.title, 24)}" (u undo · h hidden: ${this.getArchivedCount()})`
+    );
+  }
+
+  private undoLastArchive(): void {
+    while (this.archiveUndoStack.length > 0) {
+      const id = this.archiveUndoStack.pop()!;
+      if (!this.archivedSet.has(id)) continue;
+      this.archivedSet.delete(id);
+      if (this.daemonClient) {
+        this.daemonClient.send({ type: "unarchive-session", sessionId: id });
+      } else {
+        this.persistArchivedIds();
+      }
+      const rec = this.catalog.find((s) => s.id === id);
+      if (rec) {
+        rec.archived = false;
+      }
+      this.rebuildItems(id);
+      this.renderer.invalidate();
+      this.flashStatus(
+        rec ? `Restored "${truncateDisplay(rec.title, 28)}"` : "Restored session"
+      );
+      return;
+    }
+    const cnt = this.getArchivedCount();
+    this.flashStatus(
+      cnt > 0 ? `Nothing to undo (press h to browse ${cnt} hidden)` : "Nothing to undo"
+    );
+  }
+
+  private toggleArchivedView(): void {
+    this.showArchived = !this.showArchived;
+    this.selectedIndex = 0;
+    this.scrollTop = 0;
+    this.rebuildItems();
+    this.renderer.invalidate();
+    if (this.showArchived) {
+      const cnt = this.getArchivedCount();
+      this.flashStatus(
+        cnt > 0
+          ? `Hidden sessions (${cnt}) — d/u restore · Enter open · h/Esc back`
+          : "No hidden sessions (press h or Esc to return)"
+      );
+    } else {
+      this.flashStatus("Showing active sessions");
+    }
   }
 
   private toggleGroupCollapse(groupName: string): void {
@@ -962,19 +1872,75 @@ export class CommandCenterApp {
   }
 
   private refreshCatalog(): void {
-    const keepId = this.items[this.selectedIndex]?.session?.id;
+    let keepId = this.items[this.selectedIndex]?.session?.id;
     this.catalog = loadSessionCatalog({
       agyDataDir: this.opts.agyDataDir,
       cwdMapPath: this.opts.cwdMapPath,
       readTimes: this.uiState.readTimes,
+      archivedIds: this.archivedSet,
+      includeArchived: true,
       includeSubagents: this.showAll,
     });
+    const promoted = this.reconcileTempSessions();
+    if (keepId && promoted.has(keepId)) {
+      keepId = promoted.get(keepId);
+    }
     this.rebuildItems(keepId);
     this.scheduleRender();
   }
 
+  private reconcileTempSessions(): Map<string, string> {
+    const promoted = new Map<string, string>();
+    if (this.tempSessions.length === 0) return promoted;
+
+    const orderedTemps = [...this.tempSessions].reverse();
+    const claimedRealIds = new Set<string>();
+
+    for (const temp of orderedTemps) {
+      const meta = this.tempSessionMeta.get(temp.id);
+      if (!meta) continue;
+      const match = this.catalog.find(
+        (real) =>
+          !meta.knownIdsAtLaunch.has(real.id) &&
+          !claimedRealIds.has(real.id) &&
+          !this.localPtys.has(real.id) &&
+          real.updatedAtMs >= meta.createdAtMs - 5000 &&
+          Boolean(real.cwd) &&
+          normalizeDirPath(real.cwd) === meta.cwd
+      );
+      if (!match) continue;
+
+      claimedRealIds.add(match.id);
+      promoted.set(temp.id, match.id);
+
+      const pty = this.localPtys.get(temp.id);
+      if (pty) {
+        this.localPtys.delete(temp.id);
+        pty.key = match.id;
+        this.localPtys.set(match.id, pty);
+      }
+      if (this.activeSessionId === temp.id) {
+        this.activeSessionId = match.id;
+      }
+      if (temp.lastReadAtMs > 0) {
+        const readAt = Math.max(match.lastReadAtMs, temp.lastReadAtMs);
+        match.lastReadAtMs = readAt;
+        this.uiState.readTimes[match.id] = readAt;
+        this.scheduleStateSave();
+      }
+      this.tempSessionMeta.delete(temp.id);
+    }
+
+    if (promoted.size > 0) {
+      this.tempSessions = this.tempSessions.filter((t) => !promoted.has(t.id));
+    }
+    return promoted;
+  }
+
   private rebuildItems(keepSessionId?: string): void {
-    const merged = [...this.tempSessions, ...this.catalog];
+    const merged = this.showArchived
+      ? this.catalog.filter((s) => s.archived)
+      : [...this.tempSessions, ...this.catalog.filter((s) => !s.archived)];
     const filtered = filterSessions(merged, this.filterQuery);
     this.items = buildSidebarItems(filtered, this.groupMode, this.collapsedGroups);
 
@@ -991,9 +1957,9 @@ export class CommandCenterApp {
     this.ensureSelectionVisible(this.getLayout());
   }
 
-  private getActivePty(): PtySession | null {
+  private getActivePty(): PtyRenderView | null {
     if (!this.activeSessionId) return null;
-    return this.livePtys.get(this.activeSessionId) ?? null;
+    return this.getLivePtys().get(this.activeSessionId) ?? null;
   }
 
   private flashStatus(msg: string): void {
@@ -1021,16 +1987,22 @@ export class CommandCenterApp {
         scrollTop: this.scrollTop,
         activeSessionId: this.activeSessionId,
         activePty: this.getActivePty(),
-        livePtys: this.livePtys,
+        livePtys: this.getLivePtys(),
         filterQuery: this.filterQuery,
         showAll: this.showAll,
+        showArchived: this.showArchived,
+        archivedCount: this.getArchivedCount(),
         skipPermissions: this.opts.agyArgs.includes("--dangerously-skip-permissions"),
+        daemonConnected: this.daemonClient !== null,
         draggingDivider: this.draggingDivider,
         statusMessage: this.statusMessage,
         spinnerFrame: this.spinnerFrame,
-        newSessionWorkspaces: this.filteredWorkspaces,
+        newSessionCandidates: this.newSessionCandidates,
         newSessionIndex: this.newSessionIndex,
+        newSessionScrollTop: this.newSessionScrollTop,
         newSessionQuery: this.newSessionQuery,
+        newSessionCursor: this.newSessionCursor,
+        newSessionStatusHint: this.newSessionStatusHint,
       });
     }, 16);
   }
@@ -1050,7 +2022,6 @@ export class CommandCenterApp {
     process.off("SIGHUP", this.onSignal);
     process.off("uncaughtException", this.onFatalError);
 
-    // Disable mouse, bracketed paste, show cursor, leave alternate screen
     process.stdout.write("\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[0m\x1b[?1049l");
   }
 
@@ -1065,15 +2036,46 @@ export class CommandCenterApp {
       clearTimeout(this.stateSaveTimer);
       this.stateSaveTimer = null;
     }
-    if (this.activeSessionId && this.focus === "pty") {
-      this.uiState.readTimes[this.activeSessionId] = Date.now();
-    }
-    saveUiState(this.opts.statePath, this.uiState);
 
-    for (const pty of this.livePtys.values()) {
-      pty.dispose();
+    if (this.daemonClient) {
+      // Detach cleanly — running agy PTYs stay alive inside the background daemon!
+      if (this.activeSessionId && this.focus === "pty") {
+        this.daemonClient.send({ type: "mark-read", sessionId: this.activeSessionId });
+      }
+      const liveCnt = this.countLivePtys();
+      if (!this.exitNotice && (liveCnt > 0 || this.daemonWebInfo)) {
+        const parts: string[] = [];
+        if (liveCnt > 0) {
+          parts.push(
+            `Detached from agy-cc daemon (${liveCnt} live session${liveCnt === 1 ? "" : "s"} still running in background).`
+          );
+        } else {
+          parts.push("Detached from agy-cc daemon (Web UI still running in background).");
+        }
+        if (this.daemonWebInfo) {
+          parts.push(`Web UI: ${this.daemonWebInfo.url}`);
+        }
+        parts.push("Reattach: agy-cc  |  Status: agy-cc --status  |  Stop all: agy-cc --kill");
+        this.exitNotice = parts.join("\n");
+      }
+      this.daemonClient.detach();
+      this.daemonClient = null;
+    } else {
+      if (
+        this.activeSessionId &&
+        this.focus === "pty" &&
+        !this.tempSessionMeta.has(this.activeSessionId)
+      ) {
+        this.uiState.readTimes[this.activeSessionId] = Date.now();
+      }
+      saveUiState(this.opts.statePath, this.uiState);
+
+      for (const pty of this.localPtys.values()) {
+        pty.dispose();
+      }
+      this.localPtys.clear();
     }
-    this.livePtys.clear();
+
     this.cleanupTerminal();
     process.stdin.pause();
     this.resolveExit?.();

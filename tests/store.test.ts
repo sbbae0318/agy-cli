@@ -8,6 +8,7 @@ import {
   filterSessions,
   folderLabel,
   formatRelativeAge,
+  isSessionRunning,
   loadSessionCatalog,
   loadUiState,
   parseAnnotationPbtxt,
@@ -16,7 +17,8 @@ import {
   saveUiState,
   splitPrefixedTitle,
 } from "../src/store.ts";
-import { hasUnreadReply } from "../src/renderer.ts";
+import { effectiveSessionState, hasUnreadReply } from "../src/renderer.ts";
+import type { PtyRenderView } from "../src/types.ts";
 
 describe("store parsers", () => {
   test("parses annotation .pbtxt including octal UTF-8 escapes and last_user_view_time", () => {
@@ -204,16 +206,36 @@ describe("store parsers", () => {
       saveUiState(stateFile, {
         sidebarWidth: 60,
         readTimes: { "bbbb2222-0000-0000-0000-000000000002": readAtOlder },
+        archivedIds: ["aaaa1111-0000-0000-0000-000000000001"],
       });
       const loadedState = loadUiState(stateFile);
       expect(loadedState.sidebarWidth).toBe(60);
+      expect(loadedState.archivedIds).toEqual(["aaaa1111-0000-0000-0000-000000000001"]);
 
       const sessionsWithReads = loadSessionCatalog({
         agyDataDir: agyDir,
         cwdMapPath: join(root, "missing-cwd-map.json"),
         readTimes: loadedState.readTimes,
+        archivedIds: loadedState.archivedIds,
         homeDir: fakeHome,
       });
+      expect(sessionsWithReads.map((s) => s.id)).toEqual([
+        "bbbb2222-0000-0000-0000-000000000002",
+      ]);
+
+      const archivedOnly = loadSessionCatalog({
+        agyDataDir: agyDir,
+        cwdMapPath: join(root, "missing-cwd-map.json"),
+        readTimes: loadedState.readTimes,
+        archivedIds: loadedState.archivedIds,
+        onlyArchived: true,
+        homeDir: fakeHome,
+      });
+      expect(archivedOnly.map((s) => s.id)).toEqual([
+        "aaaa1111-0000-0000-0000-000000000001",
+      ]);
+      expect(archivedOnly[0]!.archived).toBe(true);
+
       const s2 = sessionsWithReads.find(
         (s) => s.id === "bbbb2222-0000-0000-0000-000000000002"
       )!;
@@ -221,6 +243,96 @@ describe("store parsers", () => {
       expect(s2.lastReadAtMs).toBe(readAtOlder);
       expect(hasUnreadReply(s2, false)).toBe(true);
       expect(hasUnreadReply(s2, true)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("marks parent session as working when subagents or not_fully_idle are active", () => {
+    const root = mkdtempSync(join(tmpdir(), "agy-cc-subagent-"));
+    try {
+      const agyDir = join(root, "agy");
+      const fakeHome = join(root, "home");
+      mkdirSync(join(agyDir, "annotations"), { recursive: true });
+      mkdirSync(fakeHome, { recursive: true });
+
+      const db = new Database(join(agyDir, "conversation_summaries.db"));
+      db.exec(`
+        CREATE TABLE conversation_summaries (
+          conversation_id text PRIMARY KEY,
+          title text,
+          preview text,
+          step_count integer,
+          last_modified_time datetime,
+          workspace_uris text,
+          status text,
+          parent_conversation_id text,
+          nesting_depth integer,
+          not_fully_idle numeric,
+          killed numeric DEFAULT 0
+        );
+      `);
+      const ins = db.query(`
+        INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      // Parent 1: status is IDLE, not_fully_idle=1, has depth-1 & depth-2 running subagents + 1 killed subagent
+      ins.run("parent-1", "Orchestrator", "run agents", 5, "2026-12-21 03:30:00+00:00", '["file:///home/user/project/api-server"]', "CASCADE_RUN_STATUS_IDLE", "", 0, 1, 0);
+      ins.run("child-1", "", "", 2, "2026-12-21 03:35:00+00:00", "[]", "CASCADE_RUN_STATUS_RUNNING", "parent-1", 1, 1, 0);
+      ins.run("grandchild-1", "", "", 1, "2026-12-21 03:36:00+00:00", "[]", "CASCADE_RUN_STATUS_RUNNING", "child-1", 2, 1, 0);
+      ins.run("child-killed", "", "", 1, "2026-12-21 03:31:00+00:00", "[]", "CASCADE_RUN_STATUS_RUNNING", "parent-1", 1, 1, 1);
+
+      // Parent 2: status is IDLE, not_fully_idle=1 (background task running even with no child row)
+      ins.run("parent-2", "Bg Task", "watch build", 3, "2026-12-21 03:20:00+00:00", '["file:///home/user/project/web-app"]', "CASCADE_RUN_STATUS_IDLE", "", 0, 1, 0);
+
+      // Parent 3: genuinely idle (not_fully_idle=0, only idle subagent)
+      ins.run("parent-3", "Finished", "done", 4, "2026-12-21 03:10:00+00:00", '["file:///home/user/project/web-app"]', "CASCADE_RUN_STATUS_IDLE", "", 0, 0, 0);
+      ins.run("child-idle", "", "", 2, "2026-12-21 03:09:00+00:00", "[]", "CASCADE_RUN_STATUS_IDLE", "parent-3", 1, 0, 0);
+      db.close();
+
+      const sessions = loadSessionCatalog({
+        agyDataDir: agyDir,
+        cwdMapPath: join(root, "missing-cwd.json"),
+        homeDir: fakeHome,
+      });
+
+      const p1 = sessions.find((s) => s.id === "parent-1")!;
+      const p2 = sessions.find((s) => s.id === "parent-2")!;
+      const p3 = sessions.find((s) => s.id === "parent-3")!;
+
+      expect(p1.activeSubagentCount).toBe(2); // child-1 + grandchild-1 (excludes killed)
+      expect(isSessionRunning(p1)).toBe(true);
+      expect(p2.notFullyIdle).toBe(true);
+      expect(isSessionRunning(p2)).toBe(true);
+      expect(p3.activeSubagentCount).toBe(0);
+      expect(isSessionRunning(p3)).toBe(false);
+
+      const mockPty = (runState: PtyRenderView["runState"]): PtyRenderView => ({
+        key: "parent-1",
+        cwd: "/tmp",
+        runState,
+        liveTitle: "",
+        unread: false,
+        cursorVisible: true,
+        scrollOffset: 0,
+        exitCode: null,
+        isRunning: () => runState !== "exited",
+        getCursorPosition: () => ({ x: 0, y: 0 }),
+        getMouseTrackingMode: () => "none",
+        isBracketedPasteMode: () => false,
+        renderRow: () => "",
+      });
+
+      // Detached, idle PTY, and done PTY all upgrade to "working" while subagents run
+      expect(effectiveSessionState(p1, undefined).state).toBe("working");
+      expect(effectiveSessionState(p1, mockPty("idle")).state).toBe("working");
+      expect(effectiveSessionState(p1, mockPty("done")).state).toBe("working");
+      // Blocked PTY still surfaces highest priority "blocked"
+      expect(effectiveSessionState(p1, mockPty("blocked")).state).toBe("blocked");
+      // Background task not_fully_idle also shows working
+      expect(effectiveSessionState(p2, undefined).state).toBe("working");
+      // Finished parent shows detached / idle cleanly
+      expect(effectiveSessionState(p3, undefined).state).toBe("detached");
+      expect(effectiveSessionState(p3, mockPty("idle")).state).toBe("idle");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

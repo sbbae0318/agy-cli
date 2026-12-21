@@ -68,13 +68,15 @@ describe("CLI args and user config", () => {
     }
   });
 
-  test("supports CLI --dangerously-skip-permissions and -- passthrough", () => {
+  test("supports CLI --dangerously-skip-permissions, --new, --archived, and -- passthrough", () => {
     const parsed = parseCliArgs(
-      [SKIP_PERMISSIONS_FLAG, "--", "--effort", "high"],
+      [SKIP_PERMISSIONS_FLAG, "--new", "~/workspace/demo", "--archived", "--", "--effort", "high"],
       "/tmp/nonexistent-agy-cc-config.json"
     );
     expect("help" in parsed).toBe(false);
     if ("help" in parsed) return;
     expect(parsed.agyArgs).toEqual([SKIP_PERMISSIONS_FLAG, "--effort", "high"]);
+    expect(parsed.newSessionDir).toBe("~/workspace/demo");
+    expect(parsed.showArchived).toBe(true);
   });
 });

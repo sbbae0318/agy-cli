@@ -6,19 +6,19 @@ A **PTY-embedded Command Center TUI** for Google Antigravity CLI (`agy`) — bro
 
 **Split Mode (Flat aligned sidebar + live `agy` PTY):**
 ```text
-◇ AGY CC [FLT]                                   ●2 │
+◇ AGY CC [FLT]                               ●2 [+] │
   PROJECT        | SESSION                   REP  RD│       ▄▀▀▄        Antigravity CLI
 * api-server     | Auth Refactor           ●  3m now│      ▀▀▀▀▀▀       Gemini · ~/project/api-server
   web-app        | 인프라 마이그레이션     ◐ now 11m│     ▀▀▀▀▀▀▀▀
   data-pipeline  | Batch Optimizer         •  6m  2h│
   ~              | Daily Ops               ·  3h  3h│  > ...
                                                     │
- Alt+← Sidebar | Alt+↑↓ Switch | Alt+-/= Resize | Ctrl+\ Toggle             api-server · Auth Refactor
+ Alt+← Sidebar | Alt+↑↓ Switch | Alt+N New | Ctrl+\ Toggle                  api-server · Auth Refactor
 ```
 
 **Grouped Mode (`g`):**
 ```text
-◆ AGY CC [GRP]                                   ●2 │
+◆ AGY CC [GRP]                               ●2 [+] │
   PROJECTS (6)                               REP  RD│
  ▾ api-server (2)                                   │
   * Auth Refactor                          ●  3m now│
@@ -29,8 +29,15 @@ A **PTY-embedded Command Center TUI** for Google Antigravity CLI (`agy`) — bro
 
 ## Features
 
-- **Zero `tmux` dependency**: Embeds real `agy` CLI processes directly using native `Bun.Terminal` PTYs and `@xterm/headless` (24-bit TrueColor, full Korean/CJK wide-character width handling, 2,000-line scrollback, and Synchronized Output tear-free rendering).
-- **Instant background switching**: Opened `agy` sessions stay alive in a background PTY pool so switching back via `Enter`, `Alt+↑`/`Alt+↓`, or mouse click is instantaneous.
+- **Zero `tmux` dependency + Persistent Background Daemon**: Embeds real `agy` CLI processes directly using native `Bun.Terminal` PTYs and `@xterm/headless` inside a lightweight Unix-socket background daemon (`~/.cache/agy-cc/daemon.sock`, `0600`).
+  - Pressing **`q` or `Alt+Q` detaches cleanly** while all running `agy` sessions keep executing in the background (with full screen state, scrollback, and in-progress turns preserved).
+  - Run `agy-cc` again to reattach instantaneously, `agy-cc --status` to inspect running sessions, or `agy-cc --kill` to stop the daemon and all child PTYs (or pass `--no-daemon` for single-process mode).
+- **Mobile-responsive TUI (`< 72 cols`)**: Automatically switches between fullscreen session list and fullscreen `agy` PTY on narrow mobile SSH terminals (Termius, Blink, Termux) — tap any session once to open fullscreen, and tap **`[◀ CC] [▲] [▼] [+]`** on the bottom bar without needing `Alt`/`Ctrl` chords.
+- **Built-in Mobile & Desktop Web UI (`agy-cc web` / `--web`)**: Zero-CDN, self-contained responsive Web App backed by the exact same live daemon PTY pool:
+  - Slide-over Command Center drawer on mobile, split view on desktop.
+  - Native mobile Korean/CJK IME prompt composer + quick TUI key chips (`Esc`, `Tab`, `⇧Tab`, arrows, `Ctrl+C`, `PgUp`/`PgDn`) + toggleable direct terminal keyboard mode.
+  - TrueColor HTML terminal streaming over WebSocket with line-level diffs, New Session arbitrary-path browser, and Hide/Undo/Hidden controls.
+  - Automatic random access-token authentication (`HttpOnly` cookie) whenever bound to a non-loopback address (`--web-host 0.0.0.0`).
 - **Pixel-aligned, resizable sidebar**:
   - Flat aligned view (`* <project> | <title> <status> <REP> <RD>`) with exact display-width padding across ASCII, Korean/CJK, and Braille-prefixed titles (no `steps` clutter, no `[CURRENT]` alignment shift, and no duplicate folder prefixes).
   - Collapsible project-grouped view (`g`).
@@ -43,7 +50,15 @@ A **PTY-embedded Command Center TUI** for Google Antigravity CLI (`agy`) — bro
   - `●` (green): Live attached PTY (idle/ready)
   - `·` (dim): Saved session on disk (auto-spawns `agy -r <id>` in its workspace directory on demand)
 - **Standalone catalog discovery**: Reads `~/.gemini/antigravity-cli/conversation_summaries.db`, `annotations/*.pbtxt`, `history.jsonl`, and `~/.cache/agy-statusline/cwd-map.json` directly — works from any normal shell.
-- **New session launcher (`n`)**: Pick any known workspace directory (or enter a custom path) to spawn a fresh `agy` session inside the Command Center.
+- **Non-destructive session hide/archive (`d` / `u` / `h`)**: Clean finished sessions out of your Command Center list without deleting conversation history on disk:
+  - Press `d` (or `Delete`) to hide the selected session (automatically stops any running background PTY).
+  - Press `u` to undo and immediately restore the most recently hidden session.
+  - Press `h` to switch to the **Hidden view (`[HID]`)**, browse or reopen archived sessions anytime, or press `d`/`u` to restore them back to the active list. Hidden IDs persist safely in `~/.cache/agy-cc/state.json`.
+- **New session launcher (`n`, `Alt+N`, or `[+]` button)**: Start a brand-new `agy` session from **any project or arbitrary filesystem path**:
+  - Fuzzy-filter known workspaces (selected session dir, `cwd`, recently launched custom dirs, existing AGY projects, `trustedWorkspaces`, `~`).
+  - Type any absolute, tilde, or relative path (`/tmp`, `~/work/app`, `./sub`, `../other`) with live filesystem directory browsing, **shell-style `Tab` completion & subfolder drill-down**, and `Ctrl+W` / `Alt+Backspace` to step up a directory.
+  - Type a non-existent path to **create it (`mkdir -p`) and start a new session in one step**.
+  - Custom launched directories are remembered in `~/.cache/agy-cc/state.json` (`recentDirs`), and newly spawned sessions automatically reconcile to their real AGY conversation ID once created on disk (no duplicate sidebar entries).
 
 ## Requirements
 
@@ -64,14 +79,32 @@ You can also specify a custom bin directory: `./install.sh /usr/local/bin`.
 ## Usage
 
 ```bash
-# Start interactive PTY Command Center
+# Start interactive PTY Command Center (auto-starts or reattaches to background daemon)
 agy-cc
+
+# Check background daemon & live running sessions
+agy-cc --status
+
+# Stop background daemon and all running child agy PTYs
+agy-cc --kill
+
+# Run standalone single-process mode (q terminates child PTYs)
+agy-cc --no-daemon
+
+# Start Mobile & Desktop Web UI on the background daemon (LAN/Tailscale with auto token auth)
+agy-cc web --web-host 0.0.0.0 --web-port 4567
+
+# Start TUI and also enable Web UI on localhost:4567
+agy-cc --web
 
 # Start grouped by project folder
 agy-cc --grouped
 
 # Immediately open a specific conversation by ID prefix
 agy-cc --open a1b2c3d4
+
+# Immediately launch a brand-new agy session in any directory (creates dir if needed)
+agy-cc --new ~/projects/new-idea
 
 # Launch child agy sessions with --dangerously-skip-permissions
 agy-cc --dangerously-skip-permissions
@@ -84,6 +117,7 @@ agy-cc --sidebar-width 50
 
 # Non-interactive aligned table or JSON output
 agy-cc --list
+agy-cc --list --archived
 agy-cc --json
 ```
 
@@ -96,7 +130,12 @@ Set persistent defaults in `~/.config/agy-cc/config.json` (or override via `--co
   "dangerouslySkipPermissions": true,
   "agyArgs": [],
   "groupMode": "flat",
-  "sidebarWidth": 52
+  "sidebarWidth": 52,
+  "web": {
+    "enabled": false,
+    "host": "127.0.0.1",
+    "port": 4567
+  }
 }
 ```
 
@@ -110,11 +149,12 @@ When `dangerouslySkipPermissions` is enabled, the bottom status bar shows `[skip
 | `Alt+←` | Focus Sidebar / step layout toward Sidebar (`PTY-only → Split → List-only`) |
 | `Alt+→` | Focus `agy` PTY / step layout toward PTY (`List-only → Split → PTY-only`) |
 | `Alt+↑` / `Alt+↓` | Quick-switch to previous / next session |
+| `Alt+N` | Open New Session launcher from anywhere (known projects or any directory path) |
 | `Alt+-` / `Alt+=` | Shrink / widen left CC sidebar (`Shift+Alt+←/→` and `Ctrl+Alt+←/→` also supported) |
 | `Ctrl+\` | Toggle Sidebar (`Split ↔ Fullscreen PTY`) |
 | `Ctrl+G` | Fallback focus toggle (`Sidebar ↔ PTY`) for terminals intercepting `Alt+Arrow` |
 | `Shift+PgUp` / `PgDn` | Scroll right-pane PTY scrollback history |
-| `Alt+Q` | Quit `agy-cc` cleanly (terminates child PTYs & restores terminal state) |
+| `Alt+Q` | Detach from daemon cleanly (keeps running sessions alive; use `agy-cc --kill` to stop all) |
 
 ### Sidebar Focused
 | Key | Action |
@@ -124,30 +164,53 @@ When `dangerouslySkipPermissions` is enabled, the bottom status bar shows `[skip
 | `/` | Live incremental filter across project, title, path, and ID |
 | `g` | Toggle Flat aligned ↔ Grouped by project |
 | `n` | Launch a new `agy` session in a chosen directory |
-| `x` / `K` | Stop running background PTY for the selected session |
+| `d` / `Delete` | Hide/archive selected session from CC list (stops PTY if running; data stays on disk). In Hidden view, restores it |
+| `u` | Undo last hide (or restore selected session in Hidden view) |
+| `h` | Toggle Hidden/Archived sessions view (`[HID]`) |
+| `x` / `K` | Stop running background PTY for the selected session (keeps session in list) |
 | `[` / `]` (or `<` / `>`) | Shrink / widen sidebar width (`=` or `0` resets to default) |
 | `a` | Toggle interactive sessions vs all (including subagents/workflows) |
 | `r` | Refresh session catalog from disk |
-| `q` | Quit `agy-cc` |
+| `q` | Detach from daemon cleanly (or quit in `--no-daemon` mode) |
 
-### Mouse
+### New Session Launcher (`n` / `Alt+N` / `[+]`)
+| Key | Action |
+| :--- | :--- |
+| Type filter or path | Filter known workspaces, or type `/...`, `~/...`, `./...`, `../...` to browse any path |
+| `↑` / `↓` / `PgUp` / `PgDn` | Navigate candidate directories |
+| `Tab` | Autocomplete common path prefix or drill into highlighted folder |
+| `Ctrl+W` / `Alt+Backspace` | Remove last path segment (step up one directory) |
+| `Ctrl+U` | Clear input back to known workspaces |
+| `Enter` (or double-click) | Start new `agy` session in selected directory (creates directory if `[mkdir]`) |
+| `Esc` / `Ctrl+C` | Cancel and return to previous focus (Sidebar or live PTY) |
+
+### Mouse & Mobile Touch (SSH TUI)
+- **Mobile / narrow screens (`< 72 cols`)**: Tap any session once to open fullscreen PTY; tap **`[◀ CC]`**, **`[▲]`**, **`[▼]`**, **`[+]`** on the bottom bar to navigate without `Alt`/`Ctrl` chords.
+- **Click `[+]`** in the sidebar header to open or close the New Session launcher.
 - **Drag the `│` divider** left or right to resize the left Command Center sidebar live.
 - **Click** a session in the sidebar to preview/attach; **double-click** (or click the right pane) to focus the `agy` PTY.
-- **Scroll wheel** scrolls the sidebar or right-pane scrollback history. Hold `Shift` for native terminal text selection.
+- **Scroll wheel** scrolls the sidebar, New Session picker, or right-pane scrollback history. Hold `Shift` for native terminal text selection.
 
 ## Architecture
 
 ```text
-bin/agy-cc          Executable Bun entrypoint
+bin/agy-cc              Executable Bun entrypoint
 src/
-├── main.ts         CLI options (--list, --json, --open, --grouped, ...)
-├── app.ts          Command Center controller, PTY pool, focus/layout state machine
-├── store.ts        Local AGY catalog loader (SQLite + .pbtxt + history + cwd-map)
-├── pty-session.ts  Bun.Terminal PTY + @xterm/headless wrapper (OSC 7501/10/11, sync output)
-├── renderer.ts     Zero-flicker differential TrueColor renderer & layout engine
-├── input.ts        Raw stdin tokenizer (global hotkeys, SGR mouse, UTF-8/CSI passthrough)
-├── unicode.ts      East Asian / Korean / Braille cell display-width utilities
-└── types.ts        Shared TypeScript definitions
+├── main.ts             CLI options (daemon, web, --status, --kill, --open, --new, ...)
+├── daemon.ts           Background Unix-socket daemon owning shared PTY pool & state
+├── daemon-client.ts    Auto-spawning daemon client & RPC helpers
+├── daemon-protocol.ts  NDJSON Unix-socket protocol & RemotePtyProxy
+├── web-server.ts       Authenticated HTTP + WebSocket server attached to daemon
+├── web-ui.ts           Self-contained responsive Mobile + Desktop SPA (zero CDN)
+├── app.ts              TUI controller, mobile responsive navigation & focus state machine
+├── workspace-picker.ts Arbitrary path browser, Tab completion, mkdir & recent dir store
+├── store.ts            Local AGY catalog loader (SQLite + .pbtxt + history + cwd-map)
+├── pty-session.ts      Bun.Terminal PTY + @xterm/headless wrapper (OSC 7501/10/11, sync output)
+├── xterm-render.ts     24-bit TrueColor ANSI & HTML row serializers with CJK handling
+├── renderer.ts         Zero-flicker differential renderer, mobile footer bar & layout engine
+├── input.ts            Raw stdin tokenizer (global hotkeys, SGR mouse, UTF-8/CSI passthrough)
+├── unicode.ts          East Asian / Korean / Braille cell display-width utilities
+└── types.ts            Shared TypeScript definitions
 ```
 
 ## Development

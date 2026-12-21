@@ -27,6 +27,8 @@ export interface AnnotationInfo {
 export interface UiState {
   sidebarWidth?: number;
   readTimes: Record<string, number>;
+  recentDirs?: string[];
+  archivedIds?: string[];
 }
 
 const FOLDER_PREFIX_RE = /^([^|]{1,24})\s*\|\s*(.*)$/;
@@ -331,7 +333,17 @@ export function loadUiState(statePath: string): UiState {
       typeof raw.sidebarWidth === "number" && Number.isFinite(raw.sidebarWidth)
         ? raw.sidebarWidth
         : undefined;
-    return { sidebarWidth, readTimes };
+    const recentDirs = Array.isArray(raw.recentDirs)
+      ? raw.recentDirs.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+      : undefined;
+    const archivedIds = Array.isArray(raw.archivedIds)
+      ? Array.from(
+          new Set(
+            raw.archivedIds.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          )
+        )
+      : undefined;
+    return { sidebarWidth, readTimes, recentDirs, archivedIds };
   } catch {
     return { readTimes: {} };
   }
@@ -438,7 +450,9 @@ export interface LoadCatalogOptions {
   agyDataDir?: string;
   cwdMapPath?: string;
   readTimes?: Record<string, number>;
+  archivedIds?: Iterable<string>;
   includeArchived?: boolean;
+  onlyArchived?: boolean;
   includeSubagents?: boolean;
   homeDir?: string;
 }
@@ -449,6 +463,28 @@ export function defaultAgyDataDir(homeDir = homedir()): string {
 
 export function defaultCwdMapPath(homeDir = homedir()): string {
   return join(homeDir, ".cache", "agy-statusline", "cwd-map.json");
+}
+
+export function isDbStatusRunning(status: string | null | undefined): boolean {
+  if (!status) return false;
+  const u = status.toUpperCase();
+  return u === "CASCADE_RUN_STATUS_RUNNING" || u === "RUN_STATE_RUNNING";
+}
+
+export function isDbStatusBlocked(status: string | null | undefined): boolean {
+  if (!status) return false;
+  const u = status.toUpperCase();
+  return u.includes("WAITING") || u.includes("BLOCKED");
+}
+
+export function isSessionRunning(
+  session: Pick<SessionRecord, "dbStatus" | "notFullyIdle" | "activeSubagentCount">
+): boolean {
+  return (
+    isDbStatusRunning(session.dbStatus) ||
+    session.notFullyIdle ||
+    (session.activeSubagentCount ?? 0) > 0
+  );
 }
 
 /**
@@ -467,6 +503,7 @@ export function loadSessionCatalog(opts: LoadCatalogOptions = {}): SessionRecord
     join(agyDataDir, "history.jsonl")
   );
   const cwdMap = loadCwdMap(cwdMapPath);
+  const archivedSet = new Set<string>(opts.archivedIds ?? []);
 
   // Build lookup of known folderLabel -> real path from settings.json + history + cwdMap
   const knownFolderPaths = new Map<string, string>();
@@ -505,13 +542,21 @@ export function loadSessionCatalog(opts: LoadCatalogOptions = {}): SessionRecord
     parent_conversation_id: string | null;
     nesting_depth: number | null;
     not_fully_idle: number | null;
+    killed: number | null;
   }
 
   const rows: DbRow[] = [];
+  const extraParents = new Map<string, string>();
   if (existsSync(dbPath)) {
     let db: Database | null = null;
     try {
       db = new Database(dbPath, { readonly: true });
+      const colsInfo = db
+        .query<{ name: string }, []>(`PRAGMA table_info(conversation_summaries)`)
+        .all();
+      const hasKilledCol = colsInfo.some((c) => c.name === "killed");
+      const killedSelect = hasKilledCol ? "killed" : "0 AS killed";
+
       const query = db.query<DbRow, []>(`
         SELECT
           conversation_id,
@@ -523,12 +568,29 @@ export function loadSessionCatalog(opts: LoadCatalogOptions = {}): SessionRecord
           status,
           parent_conversation_id,
           nesting_depth,
-          not_fully_idle
+          not_fully_idle,
+          ${killedSelect}
         FROM conversation_summaries
         ORDER BY last_modified_time DESC
       `);
       for (const row of query.all()) {
         rows.push(row);
+      }
+
+      // Also read conversation_parents table if present (for newer/alternate AGY schemas)
+      try {
+        const parentRows = db
+          .query<{ conversation_id: string; parent_id: string }, []>(
+            `SELECT conversation_id, parent_id FROM conversation_parents`
+          )
+          .all();
+        for (const pr of parentRows) {
+          if (pr.conversation_id && pr.parent_id) {
+            extraParents.set(pr.conversation_id, pr.parent_id);
+          }
+        }
+      } catch {
+        // Table may not exist in older DB fixtures
       }
     } catch {
       // Fallback gracefully if DB is temporarily busy
@@ -541,11 +603,35 @@ export function loadSessionCatalog(opts: LoadCatalogOptions = {}): SessionRecord
     }
   }
 
-  // First pass: register all workspace_uris into knownFolderPaths
+  // First pass: register workspace_uris and build parent-child graph to propagate active subagents
+  const parentById = new Map<string, string>(extraParents);
   for (const r of rows) {
     const uriPath = parseWorkspaceUri(r.workspace_uris);
     if (uriPath && !uriPath.includes("/.gemini/antigravity-cli/worktrees/")) {
       registerKnownPath(uriPath);
+    }
+    if (r.conversation_id && r.parent_conversation_id && r.parent_conversation_id.trim()) {
+      parentById.set(r.conversation_id, r.parent_conversation_id.trim());
+    }
+  }
+
+  // Propagate active/running descendant subagents up to all ancestor conversations
+  const activeSubagentCountById = new Map<string, number>();
+  for (const r of rows) {
+    if (!r.conversation_id) continue;
+    if (Boolean(r.killed)) continue;
+    const childActive = isDbStatusRunning(r.status) || Boolean(r.not_fully_idle);
+    if (!childActive) continue;
+
+    const visited = new Set<string>([r.conversation_id]);
+    let curParent = parentById.get(r.conversation_id);
+    while (curParent && !visited.has(curParent)) {
+      visited.add(curParent);
+      activeSubagentCountById.set(
+        curParent,
+        (activeSubagentCountById.get(curParent) ?? 0) + 1
+      );
+      curParent = parentById.get(curParent);
     }
   }
 
@@ -575,7 +661,12 @@ export function loadSessionCatalog(opts: LoadCatalogOptions = {}): SessionRecord
       (Boolean(ann) || interactiveIds.has(id) || Boolean(rawTitleCandidate));
 
     if (!opts.includeSubagents && !isInteractive) continue;
-    if (!opts.includeArchived && ann?.archived) continue;
+    const isArchived = Boolean(ann?.archived) || archivedSet.has(id);
+    if (opts.onlyArchived) {
+      if (!isArchived) continue;
+    } else if (!opts.includeArchived && isArchived) {
+      continue;
+    }
 
     const { prefixFolder, cleanTitle } = splitPrefixedTitle(rawTitleCandidate);
 
@@ -635,11 +726,12 @@ export function loadSessionCatalog(opts: LoadCatalogOptions = {}): SessionRecord
       lastReadAtMs,
       stepCount: row.step_count ?? 0,
       pinned: ann?.pinned ?? false,
-      archived: ann?.archived ?? false,
+      archived: isArchived,
       starred: ann?.starred ?? false,
       markedUnread: ann?.markedUnread ?? false,
       dbStatus: row.status ?? "",
-      notFullyIdle: Boolean(row.not_fully_idle),
+      notFullyIdle: !Boolean(row.killed) && Boolean(row.not_fully_idle),
+      activeSubagentCount: activeSubagentCountById.get(id) ?? 0,
       isInteractive,
     });
   }

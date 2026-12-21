@@ -39,8 +39,10 @@ export interface SessionRecord {
   markedUnread: boolean;
   /** AGY DB status string (e.g. CASCADE_RUN_STATUS_RUNNING / CASCADE_RUN_STATUS_IDLE) */
   dbStatus: string;
-  /** Whether DB reports not_fully_idle */
+  /** Whether DB reports not_fully_idle (e.g. active turn, subagent, or background task) */
   notFullyIdle: boolean;
+  /** Number of currently running/active descendant subagents under this session */
+  activeSubagentCount: number;
   /** Whether this is an interactive top-level conversation (vs subagent/workflow) */
   isInteractive: boolean;
   /** Whether this is a locally spawned brand-new PTY session not yet matched to an ID */
@@ -63,19 +65,50 @@ export interface SidebarItem {
   session?: SessionRecord;
 }
 
+export interface PtyRenderView {
+  key: string;
+  cwd: string;
+  runState: PtyRunState;
+  liveTitle: string;
+  unread: boolean;
+  cursorVisible: boolean;
+  scrollOffset: number;
+  exitCode: number | null;
+  isRunning(): boolean;
+  getCursorPosition(): { x: number; y: number };
+  getMouseTrackingMode(): string;
+  isBracketedPasteMode(): boolean;
+  renderRow(rowIndex: number, width: number): string;
+}
+
 export const DEFAULT_SIDEBAR_WIDTH = 52;
+export const DEFAULT_WEB_PORT = 4567;
+export const NARROW_BREAKPOINT_COLS = 72;
 
 export interface AppOptions {
   agyDataDir: string;
   cwdMapPath: string;
   statePath: string;
+  socketPath: string;
   agyBin: string;
   agyArgs: string[];
   groupMode: GroupMode;
   sidebarWidth: number;
   showAll: boolean;
+  showArchived?: boolean;
   pollIntervalMs: number;
   openPrefix?: string;
+  newSessionDir?: string;
   listOnly?: boolean;
   jsonOnly?: boolean;
+  noDaemon?: boolean;
+  runDaemon?: boolean;
+  killDaemon?: boolean;
+  statusOnly?: boolean;
+  webEnabled?: boolean;
+  webOnly?: boolean;
+  webHost?: string;
+  webPort?: number;
+  webToken?: string;
+  webNoAuth?: boolean;
 }

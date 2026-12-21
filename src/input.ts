@@ -14,6 +14,7 @@ export type GlobalAction =
   | "resize-grow"
   | "scroll-up"
   | "scroll-down"
+  | "new-session"
   | "quit";
 
 export type KeyEvent =
@@ -26,7 +27,7 @@ export type KeyEvent =
       release: boolean;
       raw: string;
     }
-  | { kind: "special"; name: "up" | "down" | "left" | "right" | "enter" | "escape" | "backspace" | "tab" | "pgup" | "pgdn" | "home" | "end"; raw: string }
+  | { kind: "special"; name: "up" | "down" | "left" | "right" | "enter" | "escape" | "backspace" | "delete" | "tab" | "pgup" | "pgdn" | "home" | "end"; raw: string }
   | { kind: "paste"; text: string; raw: string }
   | { kind: "raw"; raw: string };
 
@@ -152,6 +153,11 @@ export function parseInputChunk(chunk: string): KeyEvent[] {
         i += 2;
         continue;
       }
+      if (second === "n" || second === "N") {
+        events.push({ kind: "global", action: "new-session", raw: seq });
+        i += 2;
+        continue;
+      }
       if (second === "-") {
         events.push({ kind: "global", action: "resize-shrink", raw: seq });
         i += 2;
@@ -238,10 +244,16 @@ function mapCsiSequence(seq: string): KeyEvent {
   if (seq === "\x1b[F" || seq === "\x1b[4~" || seq === "\x1b[8~") {
     return { kind: "special", name: "end", raw: seq };
   }
+  if (seq === "\x1b[3~") {
+    return { kind: "special", name: "delete", raw: seq };
+  }
 
-  // Kitty keyboard protocol Alt+Q (\x1b[113;3u)
+  // Kitty keyboard protocol Alt+Q (\x1b[113;3u) and Alt+N (\x1b[110;3u)
   if (seq === "\x1b[113;3u") {
     return { kind: "global", action: "quit", raw: seq };
+  }
+  if (seq === "\x1b[110;3u") {
+    return { kind: "global", action: "new-session", raw: seq };
   }
 
   return { kind: "raw", raw: seq };

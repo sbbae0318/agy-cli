@@ -1,7 +1,8 @@
 import { Terminal } from "@xterm/headless";
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { homedir } from "node:os";
-import type { PtyRunState } from "./types.ts";
+import type { PtyRenderView, PtyRunState } from "./types.ts";
+import { serializeXtermRowAnsi, serializeXtermRowHtml } from "./xterm-render.ts";
 
 export interface Osc7501Event {
   state?: PtyRunState;
@@ -71,8 +72,8 @@ const MAX_SYNC_HOLD_MS = 60;
  * Manages a single embedded `agy` subprocess attached to a native `Bun.Terminal`
  * PTY and backed by an `@xterm/headless` VT100/TrueColor/CJK terminal emulator.
  */
-export class PtySession {
-  readonly key: string;
+export class PtySession implements PtyRenderView {
+  key: string;
   readonly cwd: string;
   readonly terminal: Terminal;
   private proc: Bun.Subprocess | null = null;
@@ -98,7 +99,17 @@ export class PtySession {
 
   constructor(cfg: PtySessionConfig) {
     this.key = cfg.key;
-    this.cwd = cfg.cwd && existsSync(cfg.cwd) ? cfg.cwd : homedir();
+    let validCwd = homedir();
+    if (cfg.cwd) {
+      try {
+        if (statSync(cfg.cwd).isDirectory()) {
+          validCwd = cfg.cwd;
+        }
+      } catch {
+        // fallback to homedir
+      }
+    }
+    this.cwd = validCwd;
     this.cols = Math.max(20, cfg.cols);
     this.rows = Math.max(5, cfg.rows);
     this.onUpdate = cfg.onUpdate;
@@ -285,6 +296,41 @@ export class PtySession {
 
   getSize(): { cols: number; rows: number } {
     return { cols: this.cols, rows: this.rows };
+  }
+
+  getCursorPosition(): { x: number; y: number } {
+    const buf = this.terminal.buffer.active;
+    return { x: buf.cursorX, y: buf.cursorY };
+  }
+
+  getMouseTrackingMode(): string {
+    return this.terminal.modes.mouseTrackingMode;
+  }
+
+  isBracketedPasteMode(): boolean {
+    return this.terminal.modes.bracketedPasteMode;
+  }
+
+  renderRow(rowIndex: number, width: number): string {
+    return serializeXtermRowAnsi(this.terminal, this.scrollOffset, rowIndex, width);
+  }
+
+  renderHtmlRows(width = this.cols, rows = this.rows): string[] {
+    const cur = this.getCursorPosition();
+    const showCur = this.cursorVisible && this.scrollOffset === 0;
+    const out: string[] = [];
+    for (let y = 0; y < rows; y++) {
+      out.push(
+        serializeXtermRowHtml(
+          this.terminal,
+          this.scrollOffset,
+          y,
+          width,
+          showCur && y === cur.y ? cur.x : -1
+        )
+      );
+    }
+    return out;
   }
 
   resize(cols: number, rows: number): void {
