@@ -507,14 +507,13 @@ function buildRightWelcomeLines(state: RenderState): string[] {
     card.push("");
   }
 
-  card.push(`${FG_GREEN}Enter${RST} / ${FG_GREEN}→${RST}   Attach & stream live agy session`);
-  card.push(`${FG_CYAN}Alt+← / Alt+→${RST}  Switch focus between Sidebar ↔ AGY PTY`);
+  card.push(`${FG_GREEN}Enter${RST} / ${FG_GREEN}Tab${RST}    Attach & focus live agy session`);
+  card.push(`${FG_CYAN}Ctrl+G / F2${RST}    Toggle focus between AGY CC ↔ Session (${FG_CYAN}Ctrl+Space${RST})`);
   card.push(`${FG_CYAN}Alt+↑ / Alt+↓${RST}  Quick-switch prev/next session from anywhere`);
   card.push(`${FG_CYAN}Alt+N${RST} / ${FG_CYAN}n${RST}      New session in any project or directory`);
-  card.push(`${FG_CYAN}Alt+- / Alt+=${RST}  Resize sidebar (or drag │ divider with mouse)`);
-  card.push(`${FG_CYAN}Ctrl+\\${RST}         Toggle Sidebar (Split ↔ Fullscreen PTY)`);
+  card.push(`${FG_CYAN}g${RST} / ${FG_CYAN}Shift+↑↓${RST}   Group by project (fixed order; ${FG_CYAN}K/J${RST} or ${FG_CYAN}Shift+↑↓${RST} reorders)`);
   card.push(`${FG_CYAN}d${RST} / ${FG_CYAN}u${RST} / ${FG_CYAN}h${RST}       Hide/Archive session · Undo · View hidden`);
-  card.push(`${FG_CYAN}g${RST} / ${FG_CYAN}/${RST}         Group by folder / Filter sessions`);
+  card.push(`${FG_CYAN}Ctrl+\\${RST} / ${FG_CYAN}[]${RST}    Toggle fullscreen PTY · Resize sidebar (or drag │)`);
 
   const startY = Math.max(1, Math.floor((h - card.length) / 2));
   const padX = Math.max(2, Math.min(6, Math.floor((w - 58) / 2)));
@@ -839,18 +838,20 @@ function buildFooterLine(state: RenderState): string {
   } else if (focus === "pty") {
     const scrollTag =
       activePty && activePty.scrollOffset > 0
-        ? ` [SCROLL +${activePty.scrollOffset} | Shift+PgDn/End]`
+        ? ` [SCROLL +${activePty.scrollOffset} | Shift+PgDn]`
         : "";
-    left = ` Alt+← Sidebar | Alt+↑↓ Switch | Alt+N New | Alt+-/= Resize | Ctrl+\\ Toggle${scrollTag}`;
+    left = ` Ctrl+G / F2 / Ctrl+Space CC | Alt+↑↓ Switch | Alt+N New | Ctrl+\\ Fullscreen${scrollTag}`;
   } else if (focus === "filter") {
     left = " Type to filter sessions | Enter Confirm | Esc Clear";
   } else if (focus === "new-session") {
     left = " Type filter or any path (/... ~/... ./...) | Tab Complete | Enter Start | Esc Cancel";
   } else if (state.showArchived) {
-    left = " HIDDEN VIEW | ↑↓ Move | Enter Open | d/u Restore | / Filter | h/Esc Back | q Quit";
+    left = " HIDDEN VIEW | ↑↓ Move | Enter Open | d/u Restore | / Filter | h/Esc Back | q Detach";
+  } else if (state.groupMode === "grouped") {
+    left = " ↑↓ Move | Enter/Tab Open | Shift+↑↓/JK Reorder | d Hide | g Flat | / Filter | n New | q Detach";
   } else {
-    const hidTag = state.archivedCount > 0 ? `h Hidden(${state.archivedCount})` : "h Hidden";
-    left = ` ↑↓ Move | Enter Open | d Hide | ${hidTag} | / Filter | g Group | n New | x Stop | q Quit`;
+    const hidTag = state.archivedCount > 0 ? `h Hid(${state.archivedCount})` : "h Hid";
+    left = ` ↑↓ Move | Enter/Tab Open | d Hide | ${hidTag} | / Filter | g Group | n New | x Stop | q Detach`;
   }
 
   const maxRightW = Math.max(0, Math.floor(w * 0.45));

@@ -27,7 +27,7 @@ export type KeyEvent =
       release: boolean;
       raw: string;
     }
-  | { kind: "special"; name: "up" | "down" | "left" | "right" | "enter" | "escape" | "backspace" | "delete" | "tab" | "pgup" | "pgdn" | "home" | "end"; raw: string }
+  | { kind: "special"; name: "up" | "down" | "shift-up" | "shift-down" | "left" | "right" | "enter" | "escape" | "backspace" | "delete" | "tab" | "pgup" | "pgdn" | "home" | "end"; raw: string }
   | { kind: "paste"; text: string; raw: string }
   | { kind: "raw"; raw: string };
 
@@ -138,6 +138,7 @@ export function parseInputChunk(chunk: string): KeyEvent[] {
         else if (ch === "D") events.push({ kind: "special", name: "left", raw: seq });
         else if (ch === "H") events.push({ kind: "special", name: "home", raw: seq });
         else if (ch === "F") events.push({ kind: "special", name: "end", raw: seq });
+        else if (ch === "Q") events.push({ kind: "global", action: "toggle-focus", raw: seq }); // F2
         else events.push({ kind: "raw", raw: seq });
         i += seq.length;
         continue;
@@ -181,8 +182,8 @@ export function parseInputChunk(chunk: string): KeyEvent[] {
     if (ch === "\x1c") {
       // Ctrl+\
       events.push({ kind: "global", action: "toggle-sidebar", raw: ch });
-    } else if (ch === "\x07") {
-      // Ctrl+G
+    } else if (ch === "\x07" || ch === "\x00") {
+      // Ctrl+G or Ctrl+Space -> effortless CC Sidebar ↔ Session PTY focus toggle
       events.push({ kind: "global", action: "toggle-focus", raw: ch });
     } else if (ch === "\r" || ch === "\n") {
       events.push({ kind: "special", name: "enter", raw: ch });
@@ -223,12 +224,31 @@ function mapCsiSequence(seq: string): KeyEvent {
     return { kind: "global", action: "resize-grow", raw: seq };
   }
 
+  // Easy CC ↔ Session focus toggle variants: F2 (\x1b[12~ / \x1b[1;1Q), Ctrl+Tab, Kitty Ctrl+Space
+  if (
+    seq === "\x1b[12~" ||
+    seq === "\x1b[1;1Q" ||
+    seq === "\x1b[27;5;9~" ||
+    seq === "\x1b[9;5u" ||
+    seq === "\x1b[32;5u"
+  ) {
+    return { kind: "global", action: "toggle-focus", raw: seq };
+  }
+
   // Shift+PageUp / Shift+PageDown for right-pane scrollback
   if (seq === "\x1b[5;2~") {
     return { kind: "global", action: "scroll-up", raw: seq };
   }
   if (seq === "\x1b[6;2~") {
     return { kind: "global", action: "scroll-down", raw: seq };
+  }
+
+  // Shift+Up / Shift+Down for manual project group reordering in Grouped sidebar mode
+  if (seq === "\x1b[1;2A" || seq === "\x1b[2A") {
+    return { kind: "special", name: "shift-up", raw: seq };
+  }
+  if (seq === "\x1b[1;2B" || seq === "\x1b[2B") {
+    return { kind: "special", name: "shift-down", raw: seq };
   }
 
   // Standard navigation keys

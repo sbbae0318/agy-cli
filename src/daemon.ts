@@ -694,6 +694,14 @@ export class AgyDaemon {
     this.scheduleStateSave();
   }
 
+  saveProjectOrder(projectOrder: string[]): void {
+    this.uiState.projectOrder = Array.from(
+      new Set(projectOrder.filter((x) => typeof x === "string" && x.trim().length > 0))
+    );
+    this.scheduleStateSave();
+    this.broadcastState();
+  }
+
   sendPtyInput(sessionId: string, data: string): void {
     const pty = this.livePtys.get(sessionId);
     if (!pty) return;
@@ -960,6 +968,10 @@ export class AgyDaemon {
 
       case "save-sidebar-width":
         this.saveSidebarWidth(msg.width);
+        return;
+
+      case "save-project-order":
+        this.saveProjectOrder(msg.projectOrder);
         return;
     }
   }

@@ -23,6 +23,7 @@ import {
   isSessionRunning,
   loadSessionCatalog,
   loadUiState,
+  moveProjectInOrder,
   saveUiState,
   type UiState,
 } from "./store.ts";
@@ -442,6 +443,11 @@ export class CommandCenterApp {
         case "toggle-focus":
           if (this.focus === "pty") this.navigateLeft();
           else if (this.focus === "sidebar") this.navigateRight();
+          else if (this.focus === "new-session") this.closeNewSessionModal();
+          else if (this.focus === "filter") {
+            this.focus = "sidebar";
+            this.scheduleRender();
+          }
           return;
         case "resize-shrink":
           this.resizeSidebarBy(-4);
@@ -792,6 +798,12 @@ export class CommandCenterApp {
         case "down":
           this.moveSelection(1);
           return;
+        case "shift-up":
+          this.moveSelectedProject(-1);
+          return;
+        case "shift-down":
+          this.moveSelectedProject(1);
+          return;
         case "pgup":
           this.moveSelection(-Math.max(1, this.getLayout().sidebarBodyRows - 2));
           return;
@@ -896,7 +908,19 @@ export class CommandCenterApp {
       }
     } else if (ch === "h" || ch === "H") {
       this.toggleArchivedView();
-    } else if (ch === "x" || ch === "K") {
+    } else if (ch === "K") {
+      if (this.groupMode === "grouped") {
+        this.moveSelectedProject(-1);
+      } else {
+        this.stopSelectedPty();
+      }
+    } else if (ch === "J") {
+      this.moveSelectedProject(1);
+    } else if (ch === "{") {
+      this.moveSelectedProject(-1);
+    } else if (ch === "}") {
+      this.moveSelectedProject(1);
+    } else if (ch === "x") {
       this.stopSelectedPty();
     } else if (ch === "[" || ch === "<") {
       this.resizeSidebarBy(-4);
@@ -1850,6 +1874,52 @@ export class CommandCenterApp {
     this.scheduleRender();
   }
 
+  private moveSelectedProject(delta: -1 | 1): void {
+    if (this.groupMode !== "grouped") {
+      this.flashStatus("Switch to Grouped mode (g) to reorder projects");
+      return;
+    }
+    const item = this.items[this.selectedIndex];
+    if (!item) return;
+    const targetGroup =
+      item.kind === "group-header" ? item.groupName : (item.session?.folder || "~");
+    if (!targetGroup) return;
+
+    const visibleGroups: string[] = [];
+    for (const it of this.items) {
+      if (it.kind === "group-header" && it.groupName) {
+        visibleGroups.push(it.groupName);
+      }
+    }
+
+    const nextOrder = moveProjectInOrder(
+      this.uiState.projectOrder,
+      visibleGroups,
+      targetGroup,
+      delta
+    );
+    if (!nextOrder) {
+      this.flashStatus(
+        `Project "${targetGroup}" is already at the ${delta < 0 ? "top" : "bottom"}`
+      );
+      return;
+    }
+
+    this.uiState.projectOrder = nextOrder;
+    if (this.daemonClient) {
+      this.daemonClient.send({ type: "save-project-order", projectOrder: nextOrder });
+    } else {
+      this.scheduleStateSave();
+    }
+
+    if (item.kind === "group-header") {
+      this.rebuildItems(undefined, targetGroup);
+    } else {
+      this.rebuildItems(item.session?.id);
+    }
+    this.flashStatus(`Moved project "${targetGroup}" ${delta < 0 ? "up" : "down"}`);
+  }
+
   private moveSelection(delta: number): void {
     if (this.items.length === 0) return;
     this.selectedIndex = Math.max(
@@ -1937,14 +2007,26 @@ export class CommandCenterApp {
     return promoted;
   }
 
-  private rebuildItems(keepSessionId?: string): void {
+  private rebuildItems(keepSessionId?: string, keepGroupHeader?: string): void {
     const merged = this.showArchived
       ? this.catalog.filter((s) => s.archived)
       : [...this.tempSessions, ...this.catalog.filter((s) => !s.archived)];
     const filtered = filterSessions(merged, this.filterQuery);
-    this.items = buildSidebarItems(filtered, this.groupMode, this.collapsedGroups);
+    this.items = buildSidebarItems(
+      filtered,
+      this.groupMode,
+      this.collapsedGroups,
+      this.uiState.projectOrder
+    );
 
-    if (keepSessionId) {
+    if (keepGroupHeader) {
+      const found = this.items.findIndex(
+        (it) => it.kind === "group-header" && it.groupName === keepGroupHeader
+      );
+      if (found !== -1) {
+        this.selectedIndex = found;
+      }
+    } else if (keepSessionId) {
       const found = this.items.findIndex((it) => it.session?.id === keepSessionId);
       if (found !== -1) {
         this.selectedIndex = found;

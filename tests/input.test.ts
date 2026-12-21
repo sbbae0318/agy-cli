@@ -42,6 +42,29 @@ describe("input parser", () => {
     expect(parseInputChunk("\x1b[3~")).toEqual([
       { kind: "special", name: "delete", raw: "\x1b[3~" },
     ]);
+    // Easy CC <-> Session focus toggles: Ctrl+Space, F2 (SS3 & CSI), Ctrl+Tab
+    expect(parseInputChunk("\x00")).toEqual([
+      { kind: "global", action: "toggle-focus", raw: "\x00" },
+    ]);
+    expect(parseInputChunk("\x1bOQ")).toEqual([
+      { kind: "global", action: "toggle-focus", raw: "\x1bOQ" },
+    ]);
+    expect(parseInputChunk("\x1b[12~")).toEqual([
+      { kind: "global", action: "toggle-focus", raw: "\x1b[12~" },
+    ]);
+    expect(parseInputChunk("\x1b[27;5;9~")).toEqual([
+      { kind: "global", action: "toggle-focus", raw: "\x1b[27;5;9~" },
+    ]);
+    expect(parseInputChunk("\x1b[9;5u")).toEqual([
+      { kind: "global", action: "toggle-focus", raw: "\x1b[9;5u" },
+    ]);
+    // Shift+Up / Shift+Down for manual project group reordering
+    expect(parseInputChunk("\x1b[1;2A")).toEqual([
+      { kind: "special", name: "shift-up", raw: "\x1b[1;2A" },
+    ]);
+    expect(parseInputChunk("\x1b[1;2B")).toEqual([
+      { kind: "special", name: "shift-down", raw: "\x1b[1;2B" },
+    ]);
   });
 
   test("preserves Korean UTF-8 and agy special sequences like Shift+Tab", () => {

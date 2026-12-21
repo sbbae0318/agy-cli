@@ -40,7 +40,7 @@ A **PTY-embedded Command Center TUI** for Google Antigravity CLI (`agy`) — bro
   - Automatic random access-token authentication (`HttpOnly` cookie) whenever bound to a non-loopback address (`--web-host 0.0.0.0`).
 - **Pixel-aligned, resizable sidebar**:
   - Flat aligned view (`* <project> | <title> <status> <REP> <RD>`) with exact display-width padding across ASCII, Korean/CJK, and Braille-prefixed titles (no `steps` clutter, no `[CURRENT]` alignment shift, and no duplicate folder prefixes).
-  - Collapsible project-grouped view (`g`).
+  - Collapsible project-grouped view (`g`) with a **fixed / manually reorderable project order policy**: project groups never jump around when sessions finish — only sessions *within* each project sort by completion/reply recency. Move any project up/down manually with `Shift+↑`/`Shift+↓`, `K`/`J`, or `{`/`}` (and `↑`/`↓` buttons in the Web UI), persisted in `~/.cache/agy-cc/state.json`.
   - **Separate Reply (`REP`) and Read (`RD`) timers**: `REP` tracks the session's actual last agent reply (`transcript.jsonl` `PLANNER_RESPONSE`), while `RD` tracks when you last viewed/checked the session (`annotations/*.pbtxt` `last_user_view_time` + `~/.cache/agy-cc/state.json`). Viewing a session only updates `RD` and never resets `REP` or scrambles sort order; unread replies (`REP` newer than `RD`) are highlighted automatically.
   - **Live sidebar resizing**: Drag the `│` vertical divider with the mouse, or resize from anywhere with `Alt+-` / `Alt+=` (`Shift+Alt+←/→`, `Ctrl+Alt+←/→`), or `[` / `]` / `=` in the sidebar — persisted automatically in `~/.cache/agy-cc/state.json`.
 - **Live session status indicators**:
@@ -146,13 +146,11 @@ When `dangerouslySkipPermissions` is enabled, the bottom status bar shows `[skip
 ### Global (Sidebar or inside live `agy` PTY)
 | Key | Action |
 | :--- | :--- |
-| `Alt+←` | Focus Sidebar / step layout toward Sidebar (`PTY-only → Split → List-only`) |
-| `Alt+→` | Focus `agy` PTY / step layout toward PTY (`List-only → Split → PTY-only`) |
+| `Ctrl+G` / `Ctrl+Space` / `F2` | Effortless focus toggle between AGY CC Sidebar ↔ Session PTY (`Ctrl+Tab` and `Alt+←`/`Alt+→` also supported) |
 | `Alt+↑` / `Alt+↓` | Quick-switch to previous / next session |
 | `Alt+N` | Open New Session launcher from anywhere (known projects or any directory path) |
-| `Alt+-` / `Alt+=` | Shrink / widen left CC sidebar (`Shift+Alt+←/→` and `Ctrl+Alt+←/→` also supported) |
 | `Ctrl+\` | Toggle Sidebar (`Split ↔ Fullscreen PTY`) |
-| `Ctrl+G` | Fallback focus toggle (`Sidebar ↔ PTY`) for terminals intercepting `Alt+Arrow` |
+| `Alt+-` / `Alt+=` | Shrink / widen left CC sidebar (`Shift+Alt+←/→` and `Ctrl+Alt+←/→` also supported) |
 | `Shift+PgUp` / `PgDn` | Scroll right-pane PTY scrollback history |
 | `Alt+Q` | Detach from daemon cleanly (keeps running sessions alive; use `agy-cc --kill` to stop all) |
 
@@ -160,15 +158,16 @@ When `dangerouslySkipPermissions` is enabled, the bottom status bar shows `[skip
 | Key | Action |
 | :--- | :--- |
 | `↑` / `↓` or `k` / `j` | Move selection |
-| `Enter` / `→` | Attach & focus selected session (or expand/collapse project group) |
+| `Enter` / `Tab` / `→` | Attach & focus selected session (or expand/collapse project group) |
 | `/` | Live incremental filter across project, title, path, and ID |
-| `g` | Toggle Flat aligned ↔ Grouped by project |
+| `g` | Toggle Flat aligned ↔ Grouped by project (fixed project order; recency applies only inside each project) |
+| `Shift+↑` / `Shift+↓` or `K` / `J` or `{` / `}` | Manually reorder the selected project group up / down (persisted in `state.json`) |
 | `n` | Launch a new `agy` session in a chosen directory |
 | `d` / `Delete` | Hide/archive selected session from CC list (stops PTY if running; data stays on disk). In Hidden view, restores it |
 | `u` | Undo last hide (or restore selected session in Hidden view) |
 | `h` | Toggle Hidden/Archived sessions view (`[HID]`) |
-| `x` / `K` | Stop running background PTY for the selected session (keeps session in list) |
-| `[` / `]` (or `<` / `>`) | Shrink / widen sidebar width (`=` or `0` resets to default) |
+| `x` | Stop running background PTY for the selected session (keeps session in list) |
+| `[` / `]` | Shrink / widen sidebar width (`=` or `0` resets to default) |
 | `a` | Toggle interactive sessions vs all (including subagents/workflows) |
 | `r` | Refresh session catalog from disk |
 | `q` | Detach from daemon cleanly (or quit in `--no-daemon` mode) |

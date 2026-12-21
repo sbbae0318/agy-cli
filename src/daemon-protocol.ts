@@ -87,7 +87,8 @@ export type ClientMessage =
   | { type: "archive-session"; sessionId: string }
   | { type: "unarchive-session"; sessionId: string }
   | { type: "mark-read"; sessionId: string }
-  | { type: "save-sidebar-width"; width: number };
+  | { type: "save-sidebar-width"; width: number }
+  | { type: "save-project-order"; projectOrder: string[] };
 
 export type DaemonMessage =
   | { type: "state"; data: DaemonStatePayload }

@@ -29,6 +29,7 @@ export interface UiState {
   readTimes: Record<string, number>;
   recentDirs?: string[];
   archivedIds?: string[];
+  projectOrder?: string[];
 }
 
 const FOLDER_PREFIX_RE = /^([^|]{1,24})\s*\|\s*(.*)$/;
@@ -343,7 +344,14 @@ export function loadUiState(statePath: string): UiState {
           )
         )
       : undefined;
-    return { sidebarWidth, readTimes, recentDirs, archivedIds };
+    const projectOrder = Array.isArray(raw.projectOrder)
+      ? Array.from(
+          new Set(
+            raw.projectOrder.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          )
+        )
+      : undefined;
+    return { sidebarWidth, readTimes, recentDirs, archivedIds, projectOrder };
   } catch {
     return { readTimes: {} };
   }
@@ -762,18 +770,112 @@ export function filterSessions(
 }
 
 /**
+ * Deterministic fallback order for projects not yet in `savedOrder`:
+ * alphabetical (case-insensitive) with home ("~") always placed last.
+ */
+export function compareProjectNamesStable(a: string, b: string): number {
+  if (a === b) return 0;
+  if (a === "~") return 1;
+  if (b === "~") return -1;
+  return a.localeCompare(b, undefined, { sensitivity: "base" });
+}
+
+/**
+ * Compute fixed/stable project group order:
+ * 1. Projects already in `savedOrder` keep their exact manual/fixed order.
+ * 2. Newly discovered projects not yet in `savedOrder` are appended in stable alphabetical order (`~` last).
+ * Never reorders projects when session completion/reply timestamps change!
+ */
+export function resolveProjectOrder(
+  presentGroups: Iterable<string>,
+  savedOrder?: readonly string[]
+): string[] {
+  const present = new Set<string>(presentGroups);
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+
+  for (const name of savedOrder ?? []) {
+    if (present.has(name) && !seen.has(name)) {
+      ordered.push(name);
+      seen.add(name);
+    }
+  }
+
+  const unseen: string[] = [];
+  for (const name of present) {
+    if (!seen.has(name)) {
+      unseen.push(name);
+      seen.add(name);
+    }
+  }
+  unseen.sort(compareProjectNamesStable);
+  ordered.push(...unseen);
+  return ordered;
+}
+
+/**
+ * Move `groupName` up (`delta = -1`) or down (`delta = 1`) by one visible slot
+ * in the persisted project order, preserving non-visible projects cleanly.
+ * Returns the updated `projectOrder` array, or `null` if already at the boundary.
+ */
+export function moveProjectInOrder(
+  currentOrder: readonly string[] | undefined,
+  visibleGroups: readonly string[],
+  groupName: string,
+  delta: -1 | 1
+): string[] | null {
+  const visIdx = visibleGroups.indexOf(groupName);
+  if (visIdx === -1) return null;
+  const targetVisIdx = visIdx + delta;
+  if (targetVisIdx < 0 || targetVisIdx >= visibleGroups.length) return null;
+
+  const targetGroup = visibleGroups[targetVisIdx]!;
+  // Start from full persisted order + any newly visible groups in their current display order
+  const full: string[] = [];
+  const seen = new Set<string>();
+  for (const g of currentOrder ?? []) {
+    if (g && !seen.has(g)) {
+      full.push(g);
+      seen.add(g);
+    }
+  }
+  for (const g of visibleGroups) {
+    if (g && !seen.has(g)) {
+      full.push(g);
+      seen.add(g);
+    }
+  }
+
+  const fromIdx = full.indexOf(groupName);
+  if (fromIdx === -1) return null;
+  full.splice(fromIdx, 1);
+
+  const targetIdx = full.indexOf(targetGroup);
+  if (targetIdx === -1) {
+    full.push(groupName);
+  } else {
+    full.splice(delta < 0 ? targetIdx : targetIdx + 1, 0, groupName);
+  }
+  return full;
+}
+
+/**
  * Build flat or project-grouped sidebar item list.
+ * Policy for Grouped mode:
+ * - Inter-project order is FIXED / manual (`projectOrder`, unseen projects sorted stably).
+ * - Completion/reply recency ONLY reorders sessions *within* each project group.
  */
 export function buildSidebarItems(
   sessions: SessionRecord[],
   groupMode: GroupMode,
-  collapsedGroups: Set<string>
+  collapsedGroups: Set<string>,
+  projectOrder?: readonly string[]
 ): SidebarItem[] {
   if (groupMode === "flat") {
     return sessions.map((session) => ({ kind: "session", session }));
   }
 
-  // Group by folder preserving recency order of the most recent session in each folder
+  // Group by folder
   const groups = new Map<string, SessionRecord[]>();
   for (const s of sessions) {
     const key = s.folder || "~";
@@ -785,8 +887,21 @@ export function buildSidebarItems(
     list.push(s);
   }
 
+  // Policy: sort sessions *within* each project by pinned + completion/reply recency
+  for (const list of groups.values()) {
+    list.sort((a, b) => {
+      if (a.isNewTemp !== b.isNewTemp) return a.isNewTemp ? -1 : 1;
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      return Math.max(b.lastReplyAtMs, b.updatedAtMs) - Math.max(a.lastReplyAtMs, a.updatedAtMs);
+    });
+  }
+
+  // Policy: project order itself is FIXED / manually ordered, never jumping on reply time
+  const orderedGroupNames = resolveProjectOrder(groups.keys(), projectOrder);
+
   const items: SidebarItem[] = [];
-  for (const [groupName, list] of groups.entries()) {
+  for (const groupName of orderedGroupNames) {
+    const list = groups.get(groupName)!;
     const collapsed = collapsedGroups.has(groupName);
     items.push({
       kind: "group-header",

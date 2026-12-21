@@ -117,8 +117,9 @@ export const WEB_UI_HTML = `<!doctype html>
   .session-list { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 6px; }
   .group-hdr {
     padding: 6px 8px; font-size: 12px; font-weight: 700; color: var(--purple);
-    cursor: pointer; user-select: none; display: flex; justify-content: space-between;
+    cursor: pointer; user-select: none; display: flex; align-items: center; justify-content: space-between; gap: 6px;
   }
+  .group-hdr-btns { display: inline-flex; gap: 2px; }
   .sess-row {
     display: flex; align-items: center; gap: 8px; padding: 9px 9px;
     border-radius: 8px; cursor: pointer; margin-bottom: 2px; border: 1px solid transparent;
@@ -414,6 +415,7 @@ export const WEB_UI_HTML = `<!doctype html>
     ptys: new Map(),
     activeSessionId: null,
     groupMode: "flat",
+    projectOrder: [],
     showHidden: false,
     filter: "",
     collapsedGroups: new Set(),
@@ -532,6 +534,7 @@ export const WEB_UI_HTML = `<!doctype html>
       if (msg.type === "state") {
         state.catalog = msg.catalog || [];
         state.tempSessions = msg.tempSessions || [];
+        state.projectOrder = msg.projectOrder || [];
         state.ptys = new Map((msg.ptys || []).map((p) => [p.key, p]));
         if (!state.activeSessionId && msg.lastActiveSessionId && state.ptys.has(msg.lastActiveSessionId)) {
           state.activeSessionId = msg.lastActiveSessionId;
@@ -681,11 +684,75 @@ export const WEB_UI_HTML = `<!doctype html>
         if (!groups.has(k)) groups.set(k, []);
         groups.get(k).push(s);
       }
-      for (const [gName, list] of groups.entries()) {
+      // Policy: within each project sort by completion/reply recency; between projects keep fixed/manual order
+      for (const list of groups.values()) {
+        list.sort((a, b) => {
+          if (Boolean(a.isNewTemp) !== Boolean(b.isNewTemp)) return a.isNewTemp ? -1 : 1;
+          if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+          return Math.max(b.lastReplyAtMs || 0, b.updatedAtMs || 0) - Math.max(a.lastReplyAtMs || 0, a.updatedAtMs || 0);
+        });
+      }
+      const present = Array.from(groups.keys());
+      const ordered = [];
+      const seen = new Set();
+      for (const name of state.projectOrder) {
+        if (groups.has(name) && !seen.has(name)) { ordered.push(name); seen.add(name); }
+      }
+      const unseen = present.filter((n) => !seen.has(n)).sort((a, b) => {
+        if (a === "~" && b !== "~") return 1;
+        if (b === "~" && a !== "~") return -1;
+        return a.localeCompare(b, undefined, { sensitivity: "base" });
+      });
+      ordered.push(...unseen);
+
+      const moveGroup = (gName, delta) => {
+        const vi = ordered.indexOf(gName);
+        const ti = vi + delta;
+        if (vi === -1 || ti < 0 || ti >= ordered.length) return;
+        const target = ordered[ti];
+        const full = [];
+        const s2 = new Set();
+        for (const x of [...state.projectOrder, ...ordered]) {
+          if (x && !s2.has(x)) { full.push(x); s2.add(x); }
+        }
+        const fromIdx = full.indexOf(gName);
+        if (fromIdx === -1) return;
+        full.splice(fromIdx, 1);
+        const tgtIdx = full.indexOf(target);
+        full.splice(delta < 0 ? tgtIdx : tgtIdx + 1, 0, gName);
+        state.projectOrder = full;
+        sendWs({ type: "save-project-order", projectOrder: full });
+        renderSidebar();
+      };
+
+      for (let gi = 0; gi < ordered.length; gi++) {
+        const gName = ordered[gi];
+        const list = groups.get(gName);
         const collapsed = state.collapsedGroups.has(gName);
         const hdr = document.createElement("div");
         hdr.className = "group-hdr";
-        hdr.textContent = (collapsed ? "▸ " : "▾ ") + gName + " (" + list.length + ")";
+        const lbl = document.createElement("span");
+        lbl.textContent = (collapsed ? "▸ " : "▾ ") + gName + " (" + list.length + ")";
+        hdr.appendChild(lbl);
+
+        const gBtns = document.createElement("span");
+        gBtns.className = "group-hdr-btns";
+        const upB = document.createElement("button");
+        upB.className = "icon-btn";
+        upB.title = "Move project up";
+        upB.textContent = "↑";
+        upB.disabled = gi === 0;
+        upB.onclick = (e) => { e.stopPropagation(); moveGroup(gName, -1); };
+        const dnB = document.createElement("button");
+        dnB.className = "icon-btn";
+        dnB.title = "Move project down";
+        dnB.textContent = "↓";
+        dnB.disabled = gi === ordered.length - 1;
+        dnB.onclick = (e) => { e.stopPropagation(); moveGroup(gName, 1); };
+        gBtns.appendChild(upB);
+        gBtns.appendChild(dnB);
+        hdr.appendChild(gBtns);
+
         hdr.onclick = () => {
           if (collapsed) state.collapsedGroups.delete(gName);
           else state.collapsedGroups.add(gName);

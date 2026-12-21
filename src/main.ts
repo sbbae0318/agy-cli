@@ -146,15 +146,14 @@ Config (~/.config/agy-cc/config.json):
   { "dangerouslySkipPermissions": true, "agyArgs": [], "groupMode": "flat" }
 
 Keybindings:
-  Alt+← / Alt+→          Switch focus / step layout (List ↔ Split ↔ Fullscreen PTY)
-  Alt+↑ / Alt+↓          Quick-switch to prev/next session from anywhere
-  Alt+N                  Open New Session launcher from anywhere (any project or path)
-  Alt+- / Alt+=          Shrink / widen left CC sidebar (or drag │ divider with mouse)
-  Ctrl+\\                 Toggle sidebar (Split ↔ Fullscreen PTY)
-  Ctrl+G                 Fallback focus toggle (Sidebar ↔ PTY; mobile-friendly!)
-  Shift+PgUp / PgDn      Scroll right-pane PTY scrollback history
-  Alt+Q / q              Detach cleanly (keeps live sessions running in background daemon)
-  Sidebar: ↑↓/jk Move · Enter Open · d Hide · u Undo · h Hidden · / Filter · g Group · n New · x Stop
+  Ctrl+G / Ctrl+Space / F2  Toggle focus between AGY CC Sidebar ↔ Session PTY (Ctrl+Tab also supported)
+  Alt+↑ / Alt+↓             Quick-switch to prev/next session from anywhere
+  Alt+N                     Open New Session launcher from anywhere (any project or path)
+  Ctrl+\\                    Toggle fullscreen PTY (Split ↔ Fullscreen PTY)
+  Alt+- / Alt+=             Shrink / widen left CC sidebar (or drag │ divider with mouse)
+  Shift+PgUp / PgDn         Scroll right-pane PTY scrollback history
+  Alt+Q / q                 Detach cleanly (keeps live sessions running in background daemon)
+  Sidebar: ↑↓/jk Move · Enter/Tab Open · d Hide · u Undo · h Hid · g Group · Shift+↑↓/JK Reorder Project · n New · x Stop
   Mobile (<72 cols): Tap session to open fullscreen · Tap [◀ CC] [▲] [▼] [+] on bottom bar
 `;
 

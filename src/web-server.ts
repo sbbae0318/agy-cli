@@ -100,6 +100,7 @@ export function startWebServer(
       tempSessions: st.tempSessions,
       ptys: st.ptys,
       lastActiveSessionId: st.lastActiveSessionId,
+      projectOrder: st.uiState.projectOrder ?? [],
       skipPermissions: daemon.opts.agyArgs.includes("--dangerously-skip-permissions"),
     });
   };
@@ -375,6 +376,13 @@ export function startWebServer(
           case "set-show-all":
             ws.data.showAll = Boolean(msg.showAll);
             ws.send(buildStateMessage(ws.data.showAll));
+            break;
+          case "save-project-order":
+            if (Array.isArray(msg.projectOrder)) {
+              daemon.saveProjectOrder(
+                msg.projectOrder.filter((x): x is string => typeof x === "string")
+              );
+            }
             break;
         }
       },

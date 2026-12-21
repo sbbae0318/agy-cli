@@ -11,14 +11,16 @@ import {
   isSessionRunning,
   loadSessionCatalog,
   loadUiState,
+  moveProjectInOrder,
   parseAnnotationPbtxt,
   parseWorkspaceUri,
   readLastReplyTimestampMs,
+  resolveProjectOrder,
   saveUiState,
   splitPrefixedTitle,
 } from "../src/store.ts";
 import { effectiveSessionState, hasUnreadReply } from "../src/renderer.ts";
-import type { PtyRenderView } from "../src/types.ts";
+import type { PtyRenderView, SessionRecord } from "../src/types.ts";
 
 describe("store parsers", () => {
   test("parses annotation .pbtxt including octal UTF-8 escapes and last_user_view_time", () => {
@@ -333,6 +335,88 @@ describe("store parsers", () => {
       // Finished parent shows detached / idle cleanly
       expect(effectiveSessionState(p3, undefined).state).toBe("detached");
       expect(effectiveSessionState(p3, mockPty("idle")).state).toBe("idle");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("grouped project order stays fixed across reply-time changes and supports manual reordering", () => {
+    const mk = (id: string, folder: string, lastReplyAtMs: number): SessionRecord => ({
+      id,
+      rawTitle: id,
+      title: id,
+      preview: "",
+      cwd: `/home/user/project/${folder}`,
+      folder,
+      updatedAtMs: lastReplyAtMs,
+      lastReplyAtMs,
+      lastReadAtMs: lastReplyAtMs,
+      stepCount: 1,
+      pinned: false,
+      archived: false,
+      starred: false,
+      markedUnread: false,
+      dbStatus: "CASCADE_RUN_STATUS_IDLE",
+      notFullyIdle: false,
+      activeSubagentCount: 0,
+      isInteractive: true,
+    });
+
+    // Even when `zeta` has the newest completion time, default stable order puts alpha -> beta -> zeta -> ~
+    const sessions = [
+      mk("z-new", "zeta", 9000),
+      mk("z-old", "zeta", 1000),
+      mk("h-mid", "~", 8000),
+      mk("a-old", "alpha", 2000),
+      mk("a-new", "alpha", 5000),
+    ];
+
+    const defaultGrouped = buildSidebarItems(sessions, "grouped", new Set());
+    const defaultHeaders = defaultGrouped
+      .filter((i) => i.kind === "group-header")
+      .map((i) => i.groupName);
+    expect(defaultHeaders).toEqual(["alpha", "zeta", "~"]);
+
+    // Within each project, sessions ARE sorted by completion/reply time descending
+    const alphaSessions = defaultGrouped
+      .filter((i) => i.kind === "session" && i.session!.folder === "alpha")
+      .map((i) => i.session!.id);
+    expect(alphaSessions).toEqual(["a-new", "a-old"]);
+    const zetaSessions = defaultGrouped
+      .filter((i) => i.kind === "session" && i.session!.folder === "zeta")
+      .map((i) => i.session!.id);
+    expect(zetaSessions).toEqual(["z-new", "z-old"]);
+
+    // Manual project order is preserved even when another project gets a brand-new reply
+    const manualOrder = ["zeta", "~", "alpha"];
+    const updatedSessions = [
+      mk("a-very-new", "alpha", 99999),
+      ...sessions,
+    ];
+    const manualGrouped = buildSidebarItems(updatedSessions, "grouped", new Set(), manualOrder);
+    const manualHeaders = manualGrouped
+      .filter((i) => i.kind === "group-header")
+      .map((i) => i.groupName);
+    expect(manualHeaders).toEqual(["zeta", "~", "alpha"]);
+
+    // Inside alpha, a-very-new moved to the top while alpha itself stayed fixed at position 3!
+    const alphaAfter = manualGrouped
+      .filter((i) => i.kind === "session" && i.session!.folder === "alpha")
+      .map((i) => i.session!.id);
+    expect(alphaAfter).toEqual(["a-very-new", "a-new", "a-old"]);
+
+    // moveProjectInOrder moves across visible groups cleanly while keeping non-visible entries intact
+    const nextOrder = moveProjectInOrder(["zeta", "hidden-proj", "~", "alpha"], ["zeta", "~", "alpha"], "alpha", -1);
+    expect(nextOrder).toEqual(["zeta", "hidden-proj", "alpha", "~"]);
+    expect(resolveProjectOrder(["zeta", "~", "alpha"], nextOrder!)).toEqual(["zeta", "alpha", "~"]);
+    expect(moveProjectInOrder(nextOrder!, ["zeta", "alpha", "~"], "zeta", -1)).toBeNull();
+
+    // Persistence round-trip in state.json
+    const root = mkdtempSync(join(tmpdir(), "agy-cc-projorder-"));
+    try {
+      const statePath = join(root, "state.json");
+      saveUiState(statePath, { readTimes: {}, projectOrder: nextOrder! });
+      expect(loadUiState(statePath).projectOrder).toEqual(nextOrder!);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
