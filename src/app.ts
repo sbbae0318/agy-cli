@@ -1,3 +1,4 @@
+import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { DaemonClient, ensureDaemonRunning } from "./daemon-client.ts";
 import {
@@ -8,6 +9,7 @@ import {
 } from "./daemon-protocol.ts";
 import { parseInputChunk, translateSgrMouse, type KeyEvent } from "./input.ts";
 import { PtySession } from "./pty-session.ts";
+import { defaultPtyStateDir, planPtyRebindings } from "./pty-tracker.ts";
 import {
   computeFooterButtons,
   computeLayout,
@@ -66,6 +68,7 @@ export class CommandCenterApp {
 
   // Local standalone state (used only when --no-daemon)
   private localPtys = new Map<string, PtySession>();
+  private localPtyStateDir: string;
 
   private catalog: SessionRecord[] = [];
   private tempSessions: SessionRecord[] = [];
@@ -84,6 +87,7 @@ export class CommandCenterApp {
   private selectedIndex = 0;
   private scrollTop = 0;
   private activeSessionId: string | null = null;
+  private pendingReboundSelectId: string | null = null;
   private statusMessage = "";
   private statusClearTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -132,6 +136,7 @@ export class CommandCenterApp {
     this.showArchived = opts.showArchived ?? false;
     this.uiState = loadUiState(opts.statePath);
     this.archivedSet = new Set(this.uiState.archivedIds ?? []);
+    this.localPtyStateDir = defaultPtyStateDir(opts.socketPath);
   }
 
   private getLivePtys(): Map<string, PtyRenderView> {
@@ -168,6 +173,8 @@ export class CommandCenterApp {
         onPtyFrame: (frame) => this.handleDaemonPtyFrame(frame),
         onSessionOpened: (sessionId, focus, createdDir) =>
           this.handleDaemonSessionOpened(sessionId, focus, createdDir),
+        onSessionRebound: (oldSessionId, newSessionId) =>
+          this.handleDaemonSessionRebound(oldSessionId, newSessionId),
         onToast: (msg) => this.flashStatus(msg),
         onError: (msg) => this.flashStatus(msg),
         onClose: () => {
@@ -184,6 +191,7 @@ export class CommandCenterApp {
       });
       await initialWait;
     } else {
+      mkdirSync(this.localPtyStateDir, { recursive: true });
       this.refreshCatalog();
     }
 
@@ -287,7 +295,8 @@ export class CommandCenterApp {
   private resolveExit: (() => void) | null = null;
 
   private handleDaemonState(payload: DaemonStatePayload): void {
-    const keepId = this.items[this.selectedIndex]?.session?.id;
+    const keepId =
+      this.pendingReboundSelectId ?? this.items[this.selectedIndex]?.session?.id;
     this.catalog = payload.catalog;
     this.tempSessions = payload.tempSessions;
     this.uiState = payload.uiState;
@@ -340,6 +349,12 @@ export class CommandCenterApp {
         }
       }
       this.rebuildItems(keepId);
+      if (
+        this.pendingReboundSelectId &&
+        this.items.some((it) => it.session?.id === this.pendingReboundSelectId)
+      ) {
+        this.pendingReboundSelectId = null;
+      }
     }
     this.scheduleRender();
   }
@@ -387,6 +402,34 @@ export class CommandCenterApp {
       }
     }
     this.renderer.invalidate();
+    this.scheduleRender();
+  }
+
+  private handleDaemonSessionRebound(oldSessionId: string, newSessionId: string): void {
+    const existing = this.remotePtys.get(oldSessionId);
+    if (existing) {
+      this.remotePtys.delete(oldSessionId);
+      existing.key = newSessionId;
+      this.remotePtys.set(newSessionId, existing);
+    }
+    const wasSelected = this.items[this.selectedIndex]?.session?.id === oldSessionId;
+    if (this.activeSessionId === oldSessionId) {
+      this.activeSessionId = newSessionId;
+    }
+    if (wasSelected || this.activeSessionId === newSessionId) {
+      const alreadyInCatalog = this.catalog.some((s) => s.id === newSessionId);
+      if (alreadyInCatalog) {
+        this.pendingReboundSelectId = null;
+        this.rebuildItems(newSessionId);
+      } else {
+        this.pendingReboundSelectId = newSessionId;
+      }
+    }
+    if (!oldSessionId.startsWith("new-session-")) {
+      const rec = this.catalog.find((s) => s.id === newSessionId);
+      const label = rec?.title ?? newSessionId.slice(0, 8);
+      this.flashStatus(`Session switched → ${truncateDisplay(label, 28)}`);
+    }
     this.scheduleRender();
   }
 
@@ -1301,6 +1344,7 @@ export class CommandCenterApp {
       cwd: normCwd,
       cols: ptyCols,
       rows: ptyRows,
+      ptyStateDir: this.localPtyStateDir,
       onUpdate: () => this.scheduleRender(),
       onExit: () => this.scheduleRender(),
     });
@@ -1498,6 +1542,9 @@ export class CommandCenterApp {
       return;
     }
 
+    // Reconcile any in-place /fork or /switch PTY before deciding whether to spawn `agy -r`
+    this.reconcileLocalPtyKeys();
+
     let pty = this.localPtys.get(session.id);
     if (!pty || pty.runState === "exited") {
       if (pty) {
@@ -1513,6 +1560,7 @@ export class CommandCenterApp {
         cwd: session.cwd || homedir(),
         cols: ptyCols,
         rows: ptyRows,
+        ptyStateDir: this.localPtyStateDir,
         onUpdate: () => this.scheduleRender(),
         onExit: () => this.scheduleRender(),
       });
@@ -1951,12 +1999,57 @@ export class CommandCenterApp {
       includeArchived: true,
       includeSubagents: this.showAll,
     });
+    const rebound = this.reconcileLocalPtyKeys();
     const promoted = this.reconcileTempSessions();
-    if (keepId && promoted.has(keepId)) {
+    if (keepId && rebound.has(keepId)) {
+      keepId = rebound.get(keepId);
+    } else if (keepId && promoted.has(keepId)) {
       keepId = promoted.get(keepId);
     }
     this.rebuildItems(keepId);
     this.scheduleRender();
+  }
+
+  private reconcileLocalPtyKeys(): Map<string, string> {
+    const rebound = new Map<string, string>();
+    if (this.localPtys.size === 0) return rebound;
+
+    const catalogIds = new Set(this.catalog.map((s) => s.id));
+    const plan = planPtyRebindings({
+      livePtys: this.localPtys,
+      catalogIds,
+      agyDataDir: this.opts.agyDataDir,
+    });
+    if (plan.moves.length === 0) return rebound;
+
+    for (const m of plan.moves) {
+      if (m.replaceExited) {
+        m.replaceExited.dispose();
+        this.localPtys.delete(m.to);
+      }
+      this.localPtys.delete(m.from);
+    }
+    for (const m of plan.moves) {
+      m.pty.key = m.to;
+      this.localPtys.set(m.to, m.pty);
+      rebound.set(m.from, m.to);
+      if (this.activeSessionId === m.from) {
+        this.activeSessionId = m.to;
+      }
+      const tempRec = this.tempSessions.find((t) => t.id === m.from);
+      if (tempRec) {
+        const match = this.catalog.find((c) => c.id === m.to);
+        if (match && tempRec.lastReadAtMs > 0) {
+          const readAt = Math.max(match.lastReadAtMs, tempRec.lastReadAtMs);
+          match.lastReadAtMs = readAt;
+          this.uiState.readTimes[match.id] = readAt;
+          this.scheduleStateSave();
+        }
+        this.tempSessionMeta.delete(m.from);
+      }
+    }
+    this.tempSessions = this.tempSessions.filter((t) => !rebound.has(t.id));
+    return rebound;
   }
 
   private reconcileTempSessions(): Map<string, string> {

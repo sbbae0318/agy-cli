@@ -1,25 +1,37 @@
 import { Terminal } from "@xterm/headless";
-import { statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
+import { join } from "node:path";
+import {
+  bridgeSnapshotToRunState,
+  isBridgeConfirmedIdle,
+  type PtyBridgeSnapshot,
+} from "./pty-tracker.ts";
 import type { PtyRenderView, PtyRunState } from "./types.ts";
 import { serializeXtermRowAnsi, serializeXtermRowHtml } from "./xterm-render.ts";
 
+export const OSC_7501_PROBE_REPLY =
+  "\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
+
 export interface Osc7501Event {
   state?: PtyRunState;
+  kind?: string;
   title?: string;
   msg?: string;
   isProbe?: boolean;
 }
 
 /**
- * Parse AGY OSC 7501 status payload.
+ * Parse AGY OSC 7501 (Program Status Protocol) payload.
  * Supports probe (`?`), JSON (`{"state":"working","title":"..."}`),
+ * colon-delimited Program Status Protocol (`state=blocked:kind=permission:app=antigravity`),
  * and semicolon/ampersand key=value (`state=working;title=...`).
  */
 export function parseOsc7501(data: string): Osc7501Event {
   const trimmed = data.trim();
   if (!trimmed) return {};
-  if (trimmed === "?") return { isProbe: true };
+  if (trimmed === "?" || trimmed.startsWith("?:")) return { isProbe: true };
 
   let fields: Record<string, string> = {};
   if (trimmed.startsWith("{")) {
@@ -32,7 +44,10 @@ export function parseOsc7501(data: string): Osc7501Event {
       return {};
     }
   } else {
-    for (const part of trimmed.split(/[;&]/)) {
+    // Split on `:`, `;`, or `&` only when followed by a `<key>=` token so colons
+    // inside `title=...` or `msg=...` values stay intact.
+    const parts = trimmed.split(/[:;&](?=[a-zA-Z_][a-zA-Z0-9_-]*=)/);
+    for (const part of parts) {
       const eq = part.indexOf("=");
       if (eq === -1) continue;
       const k = part.slice(0, eq).trim().toLowerCase();
@@ -43,13 +58,14 @@ export function parseOsc7501(data: string): Osc7501Event {
 
   const out: Osc7501Event = {};
   const rawState = (fields.state ?? fields.status ?? "").toLowerCase();
-  if (rawState === "idle" || rawState === "ready") out.state = "idle";
+  if (rawState === "idle" || rawState === "ready" || rawState === "clear") out.state = "idle";
   else if (rawState === "working" || rawState === "running" || rawState === "busy") out.state = "working";
   else if (rawState === "blocked" || rawState === "waiting" || rawState === "needs_you" || rawState === "attention")
     out.state = "blocked";
   else if (rawState === "done" || rawState === "completed") out.state = "done";
   else if (rawState === "error" || rawState === "failed") out.state = "error";
 
+  if (fields.kind) out.kind = fields.kind.toLowerCase();
   if (fields.title) out.title = fields.title;
   if (fields.msg) out.msg = fields.msg;
   return out;
@@ -61,6 +77,8 @@ export interface PtySessionConfig {
   cwd: string;
   cols: number;
   rows: number;
+  ptyId?: string;
+  ptyStateDir?: string;
   extraEnv?: Record<string, string>;
   onUpdate: () => void;
   onExit?: (exitCode: number | null) => void;
@@ -74,6 +92,8 @@ const MAX_SYNC_HOLD_MS = 60;
  */
 export class PtySession implements PtyRenderView {
   key: string;
+  readonly ptyId: string;
+  readonly ptyStateDir: string | null;
   readonly cwd: string;
   readonly terminal: Terminal;
   private proc: Bun.Subprocess | null = null;
@@ -90,6 +110,17 @@ export class PtySession implements PtyRenderView {
   startedAtMs = Date.now();
   scrollOffset = 0;
 
+  /** Whether child emitted real OSC 7501 status updates */
+  hasOsc7501 = false;
+  private lastOsc7501AtMs = 0;
+  /** Latest statusLine bridge confirmation metadata */
+  bridgeConfirmedIdle = false;
+  bridgeUpdatedAtMs = 0;
+  /** Lightweight file-stat cache for throttled bridge polling */
+  lastBridgeCheckAtMs = 0;
+  lastBridgeMtimeMs = 0;
+  lastBridgeSize = -1;
+
   private cols: number;
   private rows: number;
   private active = false;
@@ -99,6 +130,8 @@ export class PtySession implements PtyRenderView {
 
   constructor(cfg: PtySessionConfig) {
     this.key = cfg.key;
+    this.ptyId = cfg.ptyId?.trim() || randomUUID();
+    this.ptyStateDir = cfg.ptyStateDir?.trim() || null;
     let validCwd = homedir();
     if (cfg.cwd) {
       try {
@@ -164,15 +197,23 @@ export class PtySession implements PtyRenderView {
     this.terminal.parser.registerOscHandler(0, handleTitle);
     this.terminal.parser.registerOscHandler(2, handleTitle);
 
-    // OSC 7501 AGY status reporting
+    // OSC 7501 AGY status reporting (Program Status Protocol)
     this.terminal.parser.registerOscHandler(7501, (data) => {
       const ev = parseOsc7501(data);
       if (ev.isProbe) {
+        // Advertise Program Status Protocol support so `agy` actively emits OSC 7501 state updates
+        this.writeRaw(OSC_7501_PROBE_REPLY);
         return true;
       }
       if (ev.state) {
+        this.hasOsc7501 = true;
+        this.lastOsc7501AtMs = Date.now();
         this.runState = ev.state;
-        if (!this.active && (ev.state === "blocked" || ev.state === "done" || ev.state === "error")) {
+        if (
+          !this.active &&
+          this.lastOsc7501AtMs - this.startedAtMs > 2000 &&
+          (ev.state === "blocked" || ev.state === "done" || ev.state === "error")
+        ) {
           this.unread = true;
         }
       }
@@ -232,6 +273,10 @@ export class PtySession implements PtyRenderView {
     env.TERM = "xterm-256color";
     env.COLORTERM = "truecolor";
     env.AGY_CLI_OSC94 = "off";
+    env.AGY_CC_PTY_ID = this.ptyId;
+    if (this.ptyStateDir) {
+      env.AGY_CC_PTY_STATE_DIR = this.ptyStateDir;
+    }
     if (extraEnv) {
       Object.assign(env, extraEnv);
     }
@@ -292,6 +337,67 @@ export class PtySession implements PtyRenderView {
 
   isRunning(): boolean {
     return !this.disposed && this.runState !== "exited";
+  }
+
+  getPid(): number | null {
+    return this.proc?.pid ?? null;
+  }
+
+  getPtyStatePath(): string | null {
+    if (!this.ptyStateDir) return null;
+    return join(this.ptyStateDir, `${this.ptyId}.json`);
+  }
+
+  /**
+   * Merge live state snapshot written by `agy-statusline` (`AGY_CC_PTY_ID` bridge).
+   * Returns `true` if observable PTY status metadata changed.
+   */
+  applyBridgeSnapshot(snap: PtyBridgeSnapshot): boolean {
+    if (this.disposed || this.runState === "exited") return false;
+    let changed = false;
+
+    const nextConfirmedIdle = isBridgeConfirmedIdle(snap);
+    if (this.bridgeConfirmedIdle !== nextConfirmedIdle) {
+      this.bridgeConfirmedIdle = nextConfirmedIdle;
+      changed = true;
+    }
+    if (snap.tsMs > this.bridgeUpdatedAtMs) {
+      this.bridgeUpdatedAtMs = snap.tsMs;
+    }
+
+    const mapped = bridgeSnapshotToRunState(snap);
+    if (mapped) {
+      let nextState: PtyRunState = this.runState;
+      if (mapped === "blocked") {
+        nextState = "blocked";
+      } else if (snap.runningSubagents > 0 || snap.taskCount > 0) {
+        if (nextState === "idle" || nextState === "done" || nextState === "starting") {
+          nextState = "working";
+        }
+      } else if (!this.hasOsc7501) {
+        nextState = mapped;
+      } else if (
+        nextConfirmedIdle &&
+        this.runState === "blocked" &&
+        snap.tsMs > this.lastOsc7501AtMs + 800
+      ) {
+        nextState = "idle";
+      }
+
+      if (nextState !== this.runState) {
+        this.runState = nextState;
+        if (
+          !this.active &&
+          Date.now() - this.startedAtMs > 2000 &&
+          (nextState === "blocked" || nextState === "error")
+        ) {
+          this.unread = true;
+        }
+        changed = true;
+      }
+    }
+
+    return changed;
   }
 
   getSize(): { cols: number; rows: number } {
@@ -403,6 +509,14 @@ export class PtySession implements PtyRenderView {
     if (this.syncTimer) {
       clearTimeout(this.syncTimer);
       this.syncTimer = null;
+    }
+    const statePath = this.getPtyStatePath();
+    if (statePath) {
+      try {
+        unlinkSync(statePath);
+      } catch {
+        // ignore
+      }
     }
     try {
       this.proc?.terminal?.close();

@@ -74,6 +74,8 @@ export interface PtyRenderView {
   cursorVisible: boolean;
   scrollOffset: number;
   exitCode: number | null;
+  bridgeConfirmedIdle?: boolean;
+  bridgeUpdatedAtMs?: number;
   isRunning(): boolean;
   getCursorPosition(): { x: number; y: number };
   getMouseTrackingMode(): string;

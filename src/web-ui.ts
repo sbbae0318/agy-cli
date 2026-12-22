@@ -561,6 +561,12 @@ export const WEB_UI_HTML = `<!doctype html>
         openDrawer(false);
         renderSidebar();
         renderTopbar();
+      } else if (msg.type === "session-rebound") {
+        if (state.activeSessionId === msg.oldSessionId) {
+          state.activeSessionId = msg.newSessionId;
+          renderSidebar();
+          renderTopbar();
+        }
       } else if (msg.type === "toast") {
         showToast(msg.message);
       }
@@ -590,8 +596,12 @@ export const WEB_UI_HTML = `<!doctype html>
       s.dbStatus === "CASCADE_RUN_STATUS_RUNNING" ||
       Boolean(s.notFullyIdle) ||
       (s.activeSubagentCount || 0) > 0;
+    const staleDbRunning =
+      Boolean(pty && pty.bridgeConfirmedIdle) &&
+      (s.activeSubagentCount || 0) === 0 &&
+      ((pty && pty.bridgeUpdatedAtMs) || 0) > (s.updatedAtMs || 0) + 2000;
     let st = pty ? pty.runState : (dbRunning ? "working" : "detached");
-    if ((st === "idle" || st === "done") && dbRunning) st = "working";
+    if ((st === "idle" || st === "done") && dbRunning && !staleDbRunning) st = "working";
     const unread = (pty && pty.unread) || unreadReply || s.markedUnread;
     if (st === "blocked") return { ch: "!", cls: "g-blocked", unread: true };
     if (st === "working" || st === "starting") return { ch: "◐", cls: "g-working", unread };

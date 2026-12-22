@@ -214,11 +214,16 @@ export function effectiveSessionState(
   const dbBlocked = isDbStatusBlocked(session.dbStatus);
   if (pty) {
     let st = pty.runState;
+    const staleDbRunning =
+      Boolean(pty.bridgeConfirmedIdle) &&
+      (session.activeSubagentCount ?? 0) === 0 &&
+      (pty.bridgeUpdatedAtMs ?? 0) > session.updatedAtMs + 2000;
     // Upgrade idle/done -> working whenever the session itself, a background task
-    // (`not_fully_idle`), or any descendant subagent is actively running in AGY DB!
-    if ((st === "idle" || st === "done") && dbRunning) {
+    // (`not_fully_idle`), or any descendant subagent is actively running in AGY DB,
+    // unless a fresher live PTY bridge explicitly confirms idle with zero tasks/subagents.
+    if ((st === "idle" || st === "done") && dbRunning && !staleDbRunning) {
       st = "working";
-    } else if (st === "idle" && dbBlocked) {
+    } else if (st === "idle" && dbBlocked && !staleDbRunning) {
       st = "blocked";
     }
     return { state: st, unread: pty.unread || unreadReply };

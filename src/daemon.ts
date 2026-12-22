@@ -1,5 +1,5 @@
 import type { Socket, SocketListener } from "bun";
-import { chmodSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname } from "node:path";
 import { probeDaemonStatus } from "./daemon-client.ts";
@@ -15,6 +15,12 @@ import {
   type PtySummary,
 } from "./daemon-protocol.ts";
 import { PtySession } from "./pty-session.ts";
+import {
+  cleanupStalePtyStateFiles,
+  defaultPtyStateDir,
+  planPtyRebindings,
+  readPtyBridgeSnapshot,
+} from "./pty-tracker.ts";
 import {
   folderLabel,
   loadSessionCatalog,
@@ -39,6 +45,7 @@ export interface WebServerHandle {
 export interface DaemonObserver {
   onStateChange: () => void;
   onPtyUpdate: (sessionId: string) => void;
+  onSessionRebound?: (oldSessionId: string, newSessionId: string) => void;
 }
 
 interface ClientConn {
@@ -53,6 +60,7 @@ const IDLE_EXIT_GRACE_MS = 5000;
 
 export class AgyDaemon {
   readonly opts: AppOptions;
+  readonly ptyStateDir: string;
   readonly startedAtMs = Date.now();
 
   private listener: SocketListener<ClientConn> | null = null;
@@ -85,6 +93,7 @@ export class AgyDaemon {
 
   constructor(opts: AppOptions) {
     this.opts = opts;
+    this.ptyStateDir = defaultPtyStateDir(opts.socketPath);
     this.uiState = loadUiState(opts.statePath);
     this.archivedSet = new Set(this.uiState.archivedIds ?? []);
   }
@@ -93,6 +102,8 @@ export class AgyDaemon {
     if (this.running) return;
     const sockPath = this.opts.socketPath;
     mkdirSync(dirname(sockPath), { recursive: true });
+    mkdirSync(this.ptyStateDir, { recursive: true });
+    cleanupStalePtyStateFiles(this.ptyStateDir, new Set());
 
     // Clean up stale socket if no live daemon responds on it
     if (existsSync(sockPath)) {
@@ -364,6 +375,8 @@ export class AgyDaemon {
       rows: sz.rows,
       mouseTrackingMode: pty.getMouseTrackingMode(),
       bracketedPasteMode: pty.isBracketedPasteMode(),
+      bridgeConfirmedIdle: pty.bridgeConfirmedIdle,
+      bridgeUpdatedAtMs: pty.bridgeUpdatedAtMs,
     };
   }
 
@@ -423,9 +436,133 @@ export class AgyDaemon {
       includeArchived: true,
       includeSubagents: true,
     });
+    this.reconcileLivePtyKeys(false);
     this.reconcileTempSessions();
     if (broadcast) {
       this.broadcastState();
+    }
+  }
+
+  private notifySessionRebound(oldId: string, newId: string): void {
+    if (this.lastActiveSessionId === oldId) {
+      this.lastActiveSessionId = newId;
+    }
+    for (const conn of this.clients) {
+      if (conn.subscribedSessionId === oldId) {
+        conn.subscribedSessionId = newId;
+        this.sendToClient(conn, {
+          type: "session-rebound",
+          oldSessionId: oldId,
+          newSessionId: newId,
+        });
+      }
+    }
+    for (const obs of this.observers) {
+      obs.onSessionRebound?.(oldId, newId);
+    }
+  }
+
+  /**
+   * Reconcile every live PTY's key against the conversation it is actually attached to
+   * (via `agy-statusline` `pty-state/<ptyId>.json` bridge and Linux `/proc/<pid>/fd`
+   * `presence/<convId>.lock` fallback). Handles `/fork`, `/switch`, `/resume`, and exact
+   * `new-session-*` promotion without spawning duplicate PTYs.
+   */
+  reconcileLivePtyKeys(broadcastOnChange = false): Map<string, string> {
+    const rebound = new Map<string, string>();
+    if (this.livePtys.size === 0) return rebound;
+
+    const catalogIds = new Set(this.catalog.map((s) => s.id));
+    const plan = planPtyRebindings({
+      livePtys: this.livePtys,
+      catalogIds,
+      agyDataDir: this.opts.agyDataDir,
+    });
+
+    if (plan.moves.length > 0) {
+      // Phase 1: detach all source keys and dispose any exited occupant at destination
+      for (const m of plan.moves) {
+        if (m.replaceExited) {
+          m.replaceExited.dispose();
+          this.livePtys.delete(m.to);
+        }
+        this.livePtys.delete(m.from);
+        const oldTimer = this.ptyFrameTimers.get(m.from);
+        if (oldTimer) {
+          clearTimeout(oldTimer);
+          this.ptyFrameTimers.delete(m.from);
+        }
+        this.lastPtySummarySig.delete(m.from);
+        this.lastPtyRunState.delete(m.from);
+      }
+
+      // Phase 2: attach all destination keys and transfer client subscriptions
+      for (const m of plan.moves) {
+        m.pty.key = m.to;
+        this.livePtys.set(m.to, m.pty);
+        this.lastPtyRunState.set(m.to, m.pty.runState);
+        rebound.set(m.from, m.to);
+
+        // If promoting a temp new-session-*, clean up temp metadata & transfer read timestamp
+        const tempRec = this.tempSessions.find((t) => t.id === m.from);
+        if (tempRec) {
+          const match = this.catalog.find((c) => c.id === m.to);
+          if (match && tempRec.lastReadAtMs > 0) {
+            const readAt = Math.max(match.lastReadAtMs, tempRec.lastReadAtMs);
+            match.lastReadAtMs = readAt;
+            this.uiState.readTimes[match.id] = readAt;
+            this.scheduleStateSave();
+          }
+          this.tempSessionMeta.delete(m.from);
+        }
+
+        this.notifySessionRebound(m.from, m.to);
+        if (this.lastActiveSessionId === m.to) {
+          this.markSessionRead(m.to, false);
+        }
+        this.schedulePtyBroadcast(m.to);
+      }
+
+      this.tempSessions = this.tempSessions.filter((t) => !rebound.has(t.id));
+    }
+
+    if (broadcastOnChange && (rebound.size > 0 || plan.stateChanged)) {
+      this.broadcastState();
+    }
+    return rebound;
+  }
+
+  private pollPtyBridgeIfChanged(pty: PtySession): void {
+    const statePath = pty.getPtyStatePath();
+    if (!statePath || !pty.isRunning()) return;
+    const now = Date.now();
+    if (now - pty.lastBridgeCheckAtMs < 350) return;
+    pty.lastBridgeCheckAtMs = now;
+
+    let st;
+    try {
+      st = statSync(statePath);
+    } catch {
+      return;
+    }
+    if (st.mtimeMs === pty.lastBridgeMtimeMs && st.size === pty.lastBridgeSize) {
+      return;
+    }
+    pty.lastBridgeMtimeMs = st.mtimeMs;
+    pty.lastBridgeSize = st.size;
+
+    const snap = readPtyBridgeSnapshot(statePath);
+    if (!snap || snap.tsMs < pty.startedAtMs - 2000) return;
+
+    pty.applyBridgeSnapshot(snap);
+    if (snap.conversationId && snap.conversationId !== pty.key) {
+      // Conversation switched in-place (/fork, /switch, /resume, or new session saved) -> sync promptly!
+      if (!this.quickRefreshTimer) {
+        this.quickRefreshTimer = setTimeout(() => {
+          this.quickRefreshTimer = null;
+          if (this.running) this.refreshCatalog(true);
+        }, 120);
+      }
     }
   }
 
@@ -459,14 +596,7 @@ export class AgyDaemon {
         pty.key = match.id;
         this.livePtys.set(match.id, pty);
       }
-      if (this.lastActiveSessionId === temp.id) {
-        this.lastActiveSessionId = match.id;
-      }
-      for (const conn of this.clients) {
-        if (conn.subscribedSessionId === temp.id) {
-          conn.subscribedSessionId = match.id;
-        }
-      }
+      this.notifySessionRebound(temp.id, match.id);
       if (temp.lastReadAtMs > 0) {
         const readAt = Math.max(match.lastReadAtMs, temp.lastReadAtMs);
         match.lastReadAtMs = readAt;
@@ -482,10 +612,19 @@ export class AgyDaemon {
   }
 
   openSession(sessionId: string, cols: number, rows: number): PtySession | null {
-    const rec =
+    // Reconcile in-place /fork / /switch PTY keys BEFORE deciding whether to spawn a new `agy -r`
+    this.reconcileLivePtyKeys(false);
+
+    let rec =
       this.tempSessions.find((s) => s.id === sessionId) ??
       this.catalog.find((s) => s.id === sessionId);
-    if (!rec) return null;
+    if (!rec) {
+      this.refreshCatalog(false);
+      rec =
+        this.tempSessions.find((s) => s.id === sessionId) ??
+        this.catalog.find((s) => s.id === sessionId);
+      if (!rec) return null;
+    }
 
     const safeCols = Math.max(20, cols);
     const safeRows = Math.max(5, rows);
@@ -505,6 +644,7 @@ export class AgyDaemon {
         cwd: rec.cwd || homedir(),
         cols: safeCols,
         rows: safeRows,
+        ptyStateDir: this.ptyStateDir,
         onUpdate: () => this.schedulePtyBroadcast(pty!.key),
         onExit: () => {
           this.schedulePtyBroadcast(pty!.key);
@@ -577,6 +717,7 @@ export class AgyDaemon {
       cwd: normCwd,
       cols: Math.max(20, cols),
       rows: Math.max(5, rows),
+      ptyStateDir: this.ptyStateDir,
       onUpdate: () => this.schedulePtyBroadcast(pty.key),
       onExit: () => {
         this.schedulePtyBroadcast(pty.key);
@@ -792,10 +933,11 @@ export class AgyDaemon {
       }
       const pty = this.livePtys.get(sessionId);
       if (pty) {
+        this.pollPtyBridgeIfChanged(pty);
         const prevState = this.lastPtyRunState.get(sessionId);
         if (prevState !== pty.runState) {
           this.lastPtyRunState.set(sessionId, pty.runState);
-          // Sync SQLite quickly after OSC 7501 state transition so subagent / not_fully_idle stays accurate
+          // Sync SQLite quickly after OSC 7501 / bridge state transition so subagent / not_fully_idle stays accurate
           if (!this.quickRefreshTimer) {
             this.quickRefreshTimer = setTimeout(() => {
               this.quickRefreshTimer = null;
@@ -803,7 +945,7 @@ export class AgyDaemon {
             }, 300);
           }
         }
-        const sig = `${pty.runState}|${pty.liveTitle}|${pty.unread}|${pty.scrollOffset}`;
+        const sig = `${pty.runState}|${pty.liveTitle}|${pty.unread}|${pty.scrollOffset}|${pty.bridgeConfirmedIdle ? 1 : 0}`;
         if (this.lastPtySummarySig.get(sessionId) !== sig) {
           this.lastPtySummarySig.set(sessionId, sig);
           this.broadcastState();

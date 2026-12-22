@@ -16,6 +16,7 @@ export interface DaemonClientHandlers {
   onState: (state: DaemonStatePayload) => void;
   onPtyFrame: (frame: PtyFrameData) => void;
   onSessionOpened?: (sessionId: string, focus: boolean, createdDir?: boolean) => void;
+  onSessionRebound?: (oldSessionId: string, newSessionId: string) => void;
   onToast?: (message: string) => void;
   onError?: (message: string) => void;
   onClose?: () => void;
@@ -221,6 +222,9 @@ export class DaemonClient {
         break;
       case "session-opened":
         this.handlers.onSessionOpened?.(msg.sessionId, msg.focus, msg.createdDir);
+        break;
+      case "session-rebound":
+        this.handlers.onSessionRebound?.(msg.oldSessionId, msg.newSessionId);
         break;
       case "toast":
         this.handlers.onToast?.(msg.message);

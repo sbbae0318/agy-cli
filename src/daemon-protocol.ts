@@ -26,6 +26,8 @@ export interface PtySummary {
   rows: number;
   mouseTrackingMode: string;
   bracketedPasteMode: boolean;
+  bridgeConfirmedIdle?: boolean;
+  bridgeUpdatedAtMs?: number;
 }
 
 export interface PtyFrameData {
@@ -94,6 +96,7 @@ export type DaemonMessage =
   | { type: "state"; data: DaemonStatePayload }
   | { type: "pty-frame"; data: PtyFrameData }
   | { type: "session-opened"; sessionId: string; focus: boolean; createdDir?: boolean }
+  | { type: "session-rebound"; oldSessionId: string; newSessionId: string }
   | { type: "status"; data: DaemonStatusInfo }
   | { type: "web-ready"; data: DaemonWebInfo }
   | { type: "toast"; message: string }
@@ -142,6 +145,8 @@ export class RemotePtyProxy implements PtyRenderView {
   cursorVisible: boolean;
   scrollOffset: number;
   exitCode: number | null;
+  bridgeConfirmedIdle: boolean;
+  bridgeUpdatedAtMs: number;
   cols: number;
   rows: number;
   private mouseTrackingMode: string;
@@ -159,6 +164,8 @@ export class RemotePtyProxy implements PtyRenderView {
     this.cursorVisible = summary.cursorVisible;
     this.scrollOffset = summary.scrollOffset;
     this.exitCode = summary.exitCode;
+    this.bridgeConfirmedIdle = Boolean(summary.bridgeConfirmedIdle);
+    this.bridgeUpdatedAtMs = summary.bridgeUpdatedAtMs ?? 0;
     this.cols = summary.cols;
     this.rows = summary.rows;
     this.mouseTrackingMode = summary.mouseTrackingMode;
@@ -174,6 +181,8 @@ export class RemotePtyProxy implements PtyRenderView {
     this.cursorVisible = summary.cursorVisible;
     this.scrollOffset = summary.scrollOffset;
     this.exitCode = summary.exitCode;
+    this.bridgeConfirmedIdle = Boolean(summary.bridgeConfirmedIdle);
+    this.bridgeUpdatedAtMs = summary.bridgeUpdatedAtMs ?? 0;
     this.cols = summary.cols;
     this.rows = summary.rows;
     this.mouseTrackingMode = summary.mouseTrackingMode;

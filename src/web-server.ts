@@ -198,6 +198,25 @@ export function startWebServer(
         }
       }
     },
+    onSessionRebound: (oldSessionId, newSessionId) => {
+      for (const ws of sockets) {
+        if (ws.data.subscribedSessionId === oldSessionId) {
+          ws.data.subscribedSessionId = newSessionId;
+          try {
+            ws.send(
+              JSON.stringify({
+                type: "session-rebound",
+                oldSessionId,
+                newSessionId,
+              })
+            );
+          } catch {
+            // ignore
+          }
+          sendPtyFrameToWs(ws, newSessionId, false);
+        }
+      }
+    },
   });
 
   const server = Bun.serve<WsClientData>({
