@@ -4,11 +4,13 @@ import { statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
+  bridgeSnapshotToBlockedKind,
   bridgeSnapshotToRunState,
   isBridgeConfirmedIdle,
+  normalizeBlockedKind,
   type PtyBridgeSnapshot,
 } from "./pty-tracker.ts";
-import type { PtyRenderView, PtyRunState } from "./types.ts";
+import type { BlockedKind, PtyRenderView, PtyRunState } from "./types.ts";
 import { serializeXtermRowAnsi, serializeXtermRowHtml } from "./xterm-render.ts";
 
 export const OSC_7501_PROBE_REPLY =
@@ -101,6 +103,7 @@ export class PtySession implements PtyRenderView {
   private onExitCb?: (exitCode: number | null) => void;
 
   runState: PtyRunState = "starting";
+  blockedKind: BlockedKind = "";
   liveTitle = "";
   unread = false;
   cursorVisible = true;
@@ -112,7 +115,9 @@ export class PtySession implements PtyRenderView {
 
   /** Whether child emitted real OSC 7501 status updates */
   hasOsc7501 = false;
-  private lastOsc7501AtMs = 0;
+  osc7501UpdatedAtMs = 0;
+  /** Timestamp when OSC 7501 explicitly transitioned out of `blocked` to a non-blocked state */
+  osc7501ClearedBlockedAtMs = 0;
   /** Latest statusLine bridge confirmation metadata */
   bridgeConfirmedIdle = false;
   bridgeUpdatedAtMs = 0;
@@ -206,12 +211,22 @@ export class PtySession implements PtyRenderView {
         return true;
       }
       if (ev.state) {
+        const prevState = this.runState;
         this.hasOsc7501 = true;
-        this.lastOsc7501AtMs = Date.now();
+        this.osc7501UpdatedAtMs = Date.now();
+        if (ev.state === "blocked") {
+          this.osc7501ClearedBlockedAtMs = 0;
+          this.blockedKind = normalizeBlockedKind(ev.kind) || "other";
+        } else {
+          if (prevState === "blocked") {
+            this.osc7501ClearedBlockedAtMs = this.osc7501UpdatedAtMs;
+          }
+          this.blockedKind = "";
+        }
         this.runState = ev.state;
         if (
           !this.active &&
-          this.lastOsc7501AtMs - this.startedAtMs > 2000 &&
+          this.osc7501UpdatedAtMs - this.startedAtMs > 2000 &&
           (ev.state === "blocked" || ev.state === "done" || ev.state === "error")
         ) {
           this.unread = true;
@@ -314,6 +329,7 @@ export class PtySession implements PtyRenderView {
       if (this.disposed) return;
       this.exitCode = code;
       this.runState = "exited";
+      this.blockedKind = "";
       this.syncOutput = false;
       this.terminal.write(`\r\n\x1b[2m[Process exited with code ${code}]\x1b[0m\r\n`, () => {
         this.onUpdate();
@@ -368,24 +384,26 @@ export class PtySession implements PtyRenderView {
     const mapped = bridgeSnapshotToRunState(snap);
     if (mapped) {
       let nextState: PtyRunState = this.runState;
+      let nextBlockedKind: BlockedKind = this.blockedKind;
       if (mapped === "blocked") {
         nextState = "blocked";
+        const bridgeKind = bridgeSnapshotToBlockedKind(snap);
+        if (!nextBlockedKind || nextBlockedKind === "other") {
+          nextBlockedKind = bridgeKind || "other";
+        }
       } else if (snap.runningSubagents > 0 || snap.taskCount > 0) {
         if (nextState === "idle" || nextState === "done" || nextState === "starting") {
           nextState = "working";
+          nextBlockedKind = "";
         }
       } else if (!this.hasOsc7501) {
         nextState = mapped;
-      } else if (
-        nextConfirmedIdle &&
-        this.runState === "blocked" &&
-        snap.tsMs > this.lastOsc7501AtMs + 800
-      ) {
-        nextState = "idle";
+        nextBlockedKind = "";
       }
 
-      if (nextState !== this.runState) {
+      if (nextState !== this.runState || nextBlockedKind !== this.blockedKind) {
         this.runState = nextState;
+        this.blockedKind = nextBlockedKind;
         if (
           !this.active &&
           Date.now() - this.startedAtMs > 2000 &&

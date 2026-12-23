@@ -1,12 +1,14 @@
 import {
   formatLocalTimestamp,
   formatRelativeAge,
-  isDbStatusBlocked,
   isDbStatusRunning,
   isSessionRunning,
+  isSessionWaiting,
+  mergeBlockedKinds,
 } from "./store.ts";
 import {
   NARROW_BREAKPOINT_COLS,
+  type BlockedKind,
   type FocusTarget,
   type GroupMode,
   type LayoutMode,
@@ -36,6 +38,7 @@ const FG_CYAN = "\x1b[38;2;88;166;255m";
 const FG_GREEN = "\x1b[38;2;63;185;80m";
 const FG_YELLOW = "\x1b[38;2;210;153;34m";
 const FG_RED = "\x1b[38;2;248;81;73m";
+const FG_MAGENTA = "\x1b[38;2;247;120;186m";
 const FG_PURPLE = "\x1b[38;2;188;140;255m";
 const FG_WHITE = "\x1b[38;2;255;255;255m";
 
@@ -208,42 +211,73 @@ export function effectiveSessionState(
   session: SessionRecord,
   pty: PtyRenderView | undefined,
   isFocusedPty = false
-): { state: PtyRunState; unread: boolean } {
+): { state: PtyRunState; blockedKind: BlockedKind; unread: boolean } {
   const unreadReply = hasUnreadReply(session, isFocusedPty);
+  const dbBlocked = isSessionWaiting(session);
   const dbRunning = isSessionRunning(session);
-  const dbBlocked = isDbStatusBlocked(session.dbStatus);
+  const dbKind: BlockedKind = session.waitingKind || (dbBlocked ? "other" : "");
+
   if (pty) {
     let st = pty.runState;
+    let blockedKind: BlockedKind = st === "blocked" ? pty.blockedKind || "other" : "";
+
     const staleDbRunning =
       Boolean(pty.bridgeConfirmedIdle) &&
       (session.activeSubagentCount ?? 0) === 0 &&
+      (session.waitingSubagentCount ?? 0) === 0 &&
       (pty.bridgeUpdatedAtMs ?? 0) > session.updatedAtMs + 2000;
-    // Upgrade idle/done -> working whenever the session itself, a background task
-    // (`not_fully_idle`), or any descendant subagent is actively running in AGY DB,
-    // unless a fresher live PTY bridge explicitly confirms idle with zero tasks/subagents.
-    if ((st === "idle" || st === "done") && dbRunning && !staleDbRunning) {
-      st = "working";
-    } else if (st === "idle" && dbBlocked && !staleDbRunning) {
+
+    const oscSupersedesDbBlocked =
+      Boolean(pty.hasOsc7501) &&
+      st !== "blocked" &&
+      (session.waitingSubagentCount ?? 0) === 0 &&
+      (pty.osc7501ClearedBlockedAtMs ?? 0) > session.updatedAtMs;
+
+    if (st === "blocked") {
+      // Enrich generic bridge/OSC blocked with specific DB waiting kind (e.g. "question")
+      blockedKind = mergeBlockedKinds(pty.blockedKind, dbKind) || "other";
+    } else if (
+      (st === "idle" || st === "done" || st === "working" || st === "starting") &&
+      dbBlocked &&
+      !oscSupersedesDbBlocked
+    ) {
+      // DB raw_summary.waiting_steps catches active ask_question / approval prompts
+      // even when status stays CASCADE_RUN_STATUS_RUNNING or PTY lacks OSC 7501.
       st = "blocked";
+      blockedKind = dbKind || "other";
+    } else if ((st === "idle" || st === "done") && dbRunning && !staleDbRunning) {
+      // Upgrade idle/done -> working whenever the session itself, a background task
+      // (`not_fully_idle`), or any descendant subagent is actively running in AGY DB,
+      // unless a fresher live PTY bridge explicitly confirms idle with zero tasks/subagents.
+      st = "working";
     }
-    return { state: st, unread: pty.unread || unreadReply };
+
+    return {
+      state: st,
+      blockedKind: st === "blocked" ? blockedKind : "",
+      unread: pty.unread || unreadReply,
+    };
   }
   if (dbBlocked) {
-    return { state: "blocked", unread: unreadReply };
+    return { state: "blocked", blockedKind: dbKind || "other", unread: unreadReply };
   }
   if (dbRunning) {
-    return { state: "working", unread: unreadReply };
+    return { state: "working", blockedKind: "", unread: unreadReply };
   }
-  return { state: "detached", unread: unreadReply };
+  return { state: "detached", blockedKind: "", unread: unreadReply };
 }
 
-function renderStatusGlyph(
+export function renderStatusGlyph(
   state: PtyRunState,
   unread: boolean,
-  spinnerFrame: number
+  spinnerFrame: number,
+  blockedKind: BlockedKind = ""
 ): { text: string; ansi: string } {
   switch (state) {
     case "blocked":
+      if (blockedKind === "question") {
+        return { text: "?", ansi: `${BOLD}${FG_MAGENTA}?${RST}` };
+      }
       return { text: "!", ansi: `${BOLD}${FG_RED}!${RST}` };
     case "working":
     case "starting": {
@@ -284,10 +318,11 @@ function buildSidebarLines(state: RenderState): string[] {
   const totalRows = layout.ptyRows;
   const lines: string[] = [];
 
-  // Count live PTYs + working/blocked sessions (including sessions with active subagents)
+  // Count live PTYs + working / question-waiting / approval-blocked sessions
   let liveCount = 0;
   let workingCount = 0;
-  let blockedCount = 0;
+  let questionCount = 0;
+  let approvalBlockedCount = 0;
   const countedIds = new Set<string>();
   for (const pty of state.livePtys.values()) {
     if (pty.isRunning()) liveCount++;
@@ -296,14 +331,20 @@ function buildSidebarLines(state: RenderState): string[] {
     if (item.kind !== "session" || !item.session) continue;
     const s = item.session;
     countedIds.add(s.id);
-    const eff = effectiveSessionState(s, state.livePtys.get(s.id), false).state;
-    if (eff === "working" || eff === "starting") workingCount++;
-    if (eff === "blocked") blockedCount++;
+    const eff = effectiveSessionState(s, state.livePtys.get(s.id), false);
+    if (eff.state === "working" || eff.state === "starting") workingCount++;
+    if (eff.state === "blocked") {
+      if (eff.blockedKind === "question") questionCount++;
+      else approvalBlockedCount++;
+    }
   }
   for (const [id, pty] of state.livePtys.entries()) {
     if (countedIds.has(id)) continue;
     if (pty.runState === "working" || pty.runState === "starting") workingCount++;
-    if (pty.runState === "blocked") blockedCount++;
+    if (pty.runState === "blocked") {
+      if (pty.blockedKind === "question") questionCount++;
+      else approvalBlockedCount++;
+    }
   }
 
   // Row 0: Sidebar Header (with clickable [+] new-session button on the right)
@@ -314,24 +355,32 @@ function buildSidebarLines(state: RenderState): string[] {
         : `${FG_CYAN}◆`
       : `${FG_DIM}◇`;
   const modeBadge = state.showArchived ? "HID" : groupMode === "grouped" ? "GRP" : "FLT";
-  const rightStats =
-    blockedCount > 0
-      ? `!${blockedCount} ●${liveCount}`
-      : workingCount > 0
-        ? `◐${workingCount} ●${liveCount}`
-        : `●${liveCount}`;
+  const statTokens: Array<{ plain: string; ansi: string }> = [];
+  if (approvalBlockedCount > 0) {
+    statTokens.push({ plain: `!${approvalBlockedCount}`, ansi: `${FG_RED}!${approvalBlockedCount}` });
+  }
+  if (questionCount > 0) {
+    statTokens.push({ plain: `?${questionCount}`, ansi: `${FG_MAGENTA}?${questionCount}` });
+  }
+  if (workingCount > 0 && (w >= 40 || statTokens.length === 0)) {
+    statTokens.push({ plain: `◐${workingCount}`, ansi: `${FG_YELLOW}◐${workingCount}` });
+  }
+  const liveColor = liveCount > 0 ? FG_GREEN : FG_MUTED;
+  statTokens.push({ plain: `●${liveCount}`, ansi: `${liveColor}●${liveCount}` });
+
+  const rightStatsPlain = statTokens.map((t) => t.plain).join(" ");
+  const rightStatsAnsi = statTokens.map((t) => t.ansi).join(" ");
   const headerLeft = ` AGY CC [${modeBadge}]`;
-  // Width budget: focusDot(1) + headerLeft + rightStats + " "(1) + "[+]"(3) + " "(1) = w
-  const leftBudget = Math.max(4, w - displayWidth(rightStats) - 6);
+  // Width budget: focusDot(1) + headerLeft + rightStatsPlain + " "(1) + "[+]"(3) + " "(1) = w
+  const leftBudget = Math.max(4, w - displayWidth(rightStatsPlain) - 6);
   const headerLeftTrim = padRightDisplay(headerLeft, leftBudget);
   const headerTitleColor = state.showArchived ? FG_YELLOW : FG_WHITE;
-  const headerRightColor = blockedCount > 0 ? FG_RED : liveCount > 0 ? FG_GREEN : FG_MUTED;
   const newBtnAnsi =
     focus === "new-session"
       ? `${BG_SEL_FOCUS}${FG_WHITE}[+]${BG_HEADER}`
       : `${FG_CYAN}[+]`;
   lines.push(
-    `${BG_HEADER}${BOLD}${focusDot}${headerTitleColor}${headerLeftTrim}${headerRightColor}${rightStats} ${newBtnAnsi} ${RST}`
+    `${BG_HEADER}${BOLD}${focusDot}${headerTitleColor}${headerLeftTrim}${rightStatsAnsi} ${newBtnAnsi} ${RST}`
   );
 
   // Row 1: Filter bar or column header
@@ -407,12 +456,12 @@ function buildSidebarLines(state: RenderState): string[] {
     const pty = state.livePtys.get(session.id);
     const isActive = state.activeSessionId === session.id;
     const isFocusedPty = isActive && focus === "pty";
-    const { state: effState, unread } = effectiveSessionState(
-      session,
-      pty,
-      isFocusedPty
-    );
-    const glyph = renderStatusGlyph(effState, unread, state.spinnerFrame);
+    const {
+      state: effState,
+      blockedKind,
+      unread,
+    } = effectiveSessionState(session, pty, isFocusedPty);
+    const glyph = renderStatusGlyph(effState, unread, state.spinnerFrame, blockedKind);
 
     // Reply time comes strictly from actual conversation replies (NEVER bumped by viewing!)
     const repAge = formatRelativeAge(session.lastReplyAtMs, nowMs);
@@ -425,11 +474,15 @@ function buildSidebarLines(state: RenderState): string[] {
       session.isNewTemp && pty?.liveTitle ? pty.liveTitle : session.title;
 
     const repColor =
-      effState === "working"
-        ? FG_YELLOW
-        : unread
-          ? `${BOLD}${FG_CYAN}`
-          : FG_MUTED;
+      effState === "blocked"
+        ? blockedKind === "question"
+          ? `${BOLD}${FG_MAGENTA}`
+          : `${BOLD}${FG_RED}`
+        : effState === "working"
+          ? FG_YELLOW
+          : unread
+            ? `${BOLD}${FG_CYAN}`
+            : FG_MUTED;
     const rdColor = isActive && rdAge === "now" ? FG_GREEN : FG_DIM;
 
     const metaSuffix = compactMeta
@@ -479,19 +532,32 @@ function buildRightWelcomeLines(state: RenderState): string[] {
 
   if (sel) {
     const selPty = state.livePtys.get(sel.id);
-    const selEff = effectiveSessionState(sel, selPty, false).state;
+    const selEff = effectiveSessionState(sel, selPty, false);
+    const subOnlyWaiting =
+      (sel.waitingSubagentCount ?? 0) > 0 &&
+      (sel.waitingStepCount ?? 0) <= (sel.waitingSubagentCount ?? 0);
     const statusLabel =
-      selEff === "working"
-        ? sel.activeSubagentCount > 0 && !isDbStatusRunning(sel.dbStatus)
-          ? `${FG_YELLOW}Working (${sel.activeSubagentCount} subagent${sel.activeSubagentCount === 1 ? "" : "s"} running)${RST}`
-          : sel.activeSubagentCount > 0
-            ? `${FG_YELLOW}Working (+${sel.activeSubagentCount} subagent${sel.activeSubagentCount === 1 ? "" : "s"})${RST}`
-            : sel.notFullyIdle && !isDbStatusRunning(sel.dbStatus)
-              ? `${FG_YELLOW}Working (background task / subagent active)${RST}`
-              : `${FG_YELLOW}Working${RST}`
-        : selEff === "blocked"
-          ? `${FG_RED}Needs attention${RST}`
-          : selEff === "idle"
+      selEff.state === "blocked"
+        ? selEff.blockedKind === "question"
+          ? subOnlyWaiting
+            ? `${BOLD}${FG_MAGENTA}Waiting for answer (subagent question)${RST}`
+            : `${BOLD}${FG_MAGENTA}Waiting for answer (question)${RST}`
+          : selEff.blockedKind === "auth"
+            ? `${BOLD}${FG_RED}Needs sign-in / auth${RST}`
+            : selEff.blockedKind === "permission"
+              ? subOnlyWaiting
+                ? `${BOLD}${FG_RED}Needs approval (subagent permission)${RST}`
+                : `${BOLD}${FG_RED}Needs approval (permission)${RST}`
+              : `${BOLD}${FG_RED}Needs attention${RST}`
+        : selEff.state === "working"
+          ? sel.activeSubagentCount > 0 && !isDbStatusRunning(sel.dbStatus)
+            ? `${FG_YELLOW}Working (${sel.activeSubagentCount} subagent${sel.activeSubagentCount === 1 ? "" : "s"} running)${RST}`
+            : sel.activeSubagentCount > 0
+              ? `${FG_YELLOW}Working (+${sel.activeSubagentCount} subagent${sel.activeSubagentCount === 1 ? "" : "s"})${RST}`
+              : sel.notFullyIdle && !isDbStatusRunning(sel.dbStatus)
+                ? `${FG_YELLOW}Working (background task / subagent active)${RST}`
+                : `${FG_YELLOW}Working${RST}`
+          : selEff.state === "idle"
             ? `${FG_GREEN}Live (idle)${RST}`
             : `${FG_DIM}Idle (detached)${RST}`;
     card.push(`${FG_DIM}Selected Session${RST}`);

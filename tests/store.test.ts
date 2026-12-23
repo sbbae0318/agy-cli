@@ -9,17 +9,19 @@ import {
   folderLabel,
   formatRelativeAge,
   isSessionRunning,
+  isSessionWaiting,
   loadSessionCatalog,
   loadUiState,
   moveProjectInOrder,
   parseAnnotationPbtxt,
+  parseRawSummaryWaitingInfo,
   parseWorkspaceUri,
   readLastReplyTimestampMs,
   resolveProjectOrder,
   saveUiState,
   splitPrefixedTitle,
 } from "../src/store.ts";
-import { effectiveSessionState, hasUnreadReply } from "../src/renderer.ts";
+import { effectiveSessionState, hasUnreadReply, renderStatusGlyph } from "../src/renderer.ts";
 import type { PtyRenderView, SessionRecord } from "../src/types.ts";
 
 describe("store parsers", () => {
@@ -417,6 +419,183 @@ describe("store parsers", () => {
       const statePath = join(root, "state.json");
       saveUiState(statePath, { readTimes: {}, projectOrder: nextOrder! });
       expect(loadUiState(statePath).projectOrder).toEqual(nextOrder!);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("decodes raw_summary waiting_steps to distinguish question vs permission vs working", () => {
+    const encodeVarint = (n: number): number[] => {
+      const out: number[] = [];
+      let v = n;
+      while (v >= 0x80) {
+        out.push((v & 0x7f) | 0x80);
+        v = Math.floor(v / 128);
+      }
+      out.push(v & 0x7f);
+      return out;
+    };
+    const pbVarint = (field: number, val: number): Uint8Array =>
+      new Uint8Array([...encodeVarint(field * 8), ...encodeVarint(val)]);
+    const pbBytes = (field: number, payload: Uint8Array): Uint8Array =>
+      new Uint8Array([
+        ...encodeVarint(field * 8 + 2),
+        ...encodeVarint(payload.byteLength),
+        ...payload,
+      ]);
+    const concat = (...parts: Uint8Array[]): Uint8Array => {
+      const len = parts.reduce((acc, p) => acc + p.byteLength, 0);
+      const out = new Uint8Array(len);
+      let off = 0;
+      for (const p of parts) {
+        out.set(p, off);
+        off += p.byteLength;
+      }
+      return out;
+    };
+    const wrapWaitingSummary = (stepPayload: Uint8Array, stepIndex = 79): Uint8Array => {
+      const wrapper = concat(pbBytes(1, stepPayload), pbVarint(2, stepIndex));
+      return concat(pbBytes(1, new TextEncoder().encode("Title")), pbVarint(5, 2), pbBytes(8, wrapper));
+    };
+
+    // 1. Live AGY ask_question shape: GENERIC(132) + WAITING(9) + requested_interaction.ask_question(f56.f22)
+    const askQuestionReq = pbBytes(22, new TextEncoder().encode("Which mode?"));
+    const askQuestionStep = concat(
+      pbVarint(1, 132),
+      pbVarint(4, 9),
+      pbBytes(56, askQuestionReq)
+    );
+    const askSummary = wrapWaitingSummary(askQuestionStep);
+    expect(parseRawSummaryWaitingInfo(askSummary)).toEqual({
+      waitingStepCount: 1,
+      waitingKind: "question",
+    });
+
+    // 2. MCP elicitation (f56.f20) -> question
+    const elicitSummary = wrapWaitingSummary(
+      concat(pbVarint(1, 132), pbVarint(4, 9), pbBytes(56, pbBytes(20, new Uint8Array([1]))))
+    );
+    expect(parseRawSummaryWaitingInfo(elicitSummary)).toEqual({
+      waitingStepCount: 1,
+      waitingKind: "question",
+    });
+
+    // 3. Generic step with args["questions"] fallback (no f56) -> question
+    const genericArgsEntry = pbBytes(1, new TextEncoder().encode("questions"));
+    const genericQuestionsSummary = wrapWaitingSummary(
+      concat(pbVarint(1, 132), pbVarint(4, 9), pbBytes(140, pbBytes(1, genericArgsEntry)))
+    );
+    expect(parseRawSummaryWaitingInfo(genericQuestionsSummary)).toEqual({
+      waitingStepCount: 1,
+      waitingKind: "question",
+    });
+
+    // 4. Tool permission / run_command confirmation (f56.f21 / f56.f3) -> permission
+    const permSummary = wrapWaitingSummary(
+      concat(pbVarint(1, 21), pbVarint(4, 9), pbBytes(56, pbBytes(21, new Uint8Array([1]))))
+    );
+    expect(parseRawSummaryWaitingInfo(permSummary)).toEqual({
+      waitingStepCount: 1,
+      waitingKind: "permission",
+    });
+
+    // 5. Completed step (status=DONE=3) is ignored
+    const doneSummary = wrapWaitingSummary(
+      concat(pbVarint(1, 132), pbVarint(4, 3), pbBytes(56, askQuestionReq))
+    );
+    expect(parseRawSummaryWaitingInfo(doneSummary)).toEqual({
+      waitingStepCount: 0,
+      waitingKind: "",
+    });
+
+    // 6. Corrupt / truncated / empty blob never throws
+    expect(parseRawSummaryWaitingInfo(null)).toEqual({ waitingStepCount: 0, waitingKind: "" });
+    expect(parseRawSummaryWaitingInfo(new Uint8Array([0x42, 0xff, 0xff]))).toEqual({
+      waitingStepCount: 0,
+      waitingKind: "",
+    });
+
+    // 7. Full SQLite catalog test: question vs permission vs working vs subagent question vs killed/idle
+    const root = mkdtempSync(join(tmpdir(), "agy-cc-waiting-db-"));
+    try {
+      const agyDir = join(root, "agy");
+      const fakeHome = join(root, "home");
+      mkdirSync(join(agyDir, "annotations"), { recursive: true });
+      mkdirSync(fakeHome, { recursive: true });
+
+      const db = new Database(join(agyDir, "conversation_summaries.db"));
+      db.exec(`
+        CREATE TABLE conversation_summaries (
+          conversation_id text PRIMARY KEY,
+          title text,
+          preview text,
+          step_count integer,
+          last_modified_time datetime,
+          workspace_uris text,
+          status text,
+          parent_conversation_id text,
+          nesting_depth integer,
+          not_fully_idle numeric,
+          killed numeric DEFAULT 0,
+          raw_summary blob
+        );
+      `);
+      const ins = db.query(`
+        INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      ins.run("sess-question", "Ask Q", "q", 10, "2026-12-23 04:30:00+00:00", "[]", "CASCADE_RUN_STATUS_RUNNING", "", 0, 1, 0, askSummary);
+      ins.run("sess-perm", "Approve Cmd", "p", 10, "2026-12-23 04:29:00+00:00", "[]", "CASCADE_RUN_STATUS_RUNNING", "", 0, 1, 0, permSummary);
+      ins.run("sess-working", "Actually Working", "w", 10, "2026-12-23 04:28:00+00:00", "[]", "CASCADE_RUN_STATUS_RUNNING", "", 0, 1, 0, pbBytes(1, new TextEncoder().encode("Working")));
+      ins.run("sess-idle-stale", "Idle Stale", "i", 10, "2026-12-23 04:27:00+00:00", "[]", "CASCADE_RUN_STATUS_IDLE", "", 0, 0, 0, askSummary);
+      ins.run("sess-parent-subq", "Parent SubQ", "ps", 10, "2026-12-23 04:26:00+00:00", "[]", "CASCADE_RUN_STATUS_IDLE", "", 0, 1, 0, null);
+      ins.run("child-subq", "", "", 3, "2026-12-23 04:26:05+00:00", "[]", "CASCADE_RUN_STATUS_RUNNING", "sess-parent-subq", 1, 1, 0, askSummary);
+      ins.run("child-killed-q", "", "", 3, "2026-12-23 04:26:05+00:00", "[]", "CASCADE_RUN_STATUS_RUNNING", "sess-working", 1, 1, 1, askSummary);
+      db.close();
+
+      const sessions = loadSessionCatalog({
+        agyDataDir: agyDir,
+        cwdMapPath: join(root, "missing-cwd-map.json"),
+        homeDir: fakeHome,
+      });
+
+      const sq = sessions.find((s) => s.id === "sess-question")!;
+      const sp = sessions.find((s) => s.id === "sess-perm")!;
+      const sw = sessions.find((s) => s.id === "sess-working")!;
+      const si = sessions.find((s) => s.id === "sess-idle-stale")!;
+      const sps = sessions.find((s) => s.id === "sess-parent-subq")!;
+
+      expect(isSessionWaiting(sq)).toBe(true);
+      expect(sq.waitingKind).toBe("question");
+      const effQ = effectiveSessionState(sq, undefined);
+      expect(effQ.state).toBe("blocked");
+      expect(effQ.blockedKind).toBe("question");
+      expect(renderStatusGlyph(effQ.state, effQ.unread, 0, effQ.blockedKind).text).toBe("?");
+
+      expect(isSessionWaiting(sp)).toBe(true);
+      expect(sp.waitingKind).toBe("permission");
+      const effP = effectiveSessionState(sp, undefined);
+      expect(effP.state).toBe("blocked");
+      expect(effP.blockedKind).toBe("permission");
+      expect(renderStatusGlyph(effP.state, effP.unread, 0, effP.blockedKind).text).toBe("!");
+
+      // Killed child waiting_steps must NOT taint sess-working
+      expect(isSessionWaiting(sw)).toBe(false);
+      const effW = effectiveSessionState(sw, undefined);
+      expect(effW.state).toBe("working");
+      expect(renderStatusGlyph(effW.state, effW.unread, 0, effW.blockedKind).text).toBe("◐");
+
+      // Fully idle session ignores leftover f8
+      expect(isSessionWaiting(si)).toBe(false);
+      expect(effectiveSessionState(si, undefined).state).toBe("detached");
+
+      // Subagent waiting on question propagates up to parent!
+      expect(isSessionWaiting(sps)).toBe(true);
+      expect(sps.waitingSubagentCount).toBe(1);
+      expect(sps.waitingKind).toBe("question");
+      const effSubQ = effectiveSessionState(sps, undefined);
+      expect(effSubQ.state).toBe("blocked");
+      expect(effSubQ.blockedKind).toBe("question");
+      expect(renderStatusGlyph(effSubQ.state, effSubQ.unread, 0, effSubQ.blockedKind).text).toBe("?");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

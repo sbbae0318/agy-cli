@@ -14,6 +14,7 @@ import {
   computeFooterButtons,
   computeLayout,
   computeModalMetrics,
+  effectiveSessionState,
   ScreenRenderer,
   type FooterButtonAction,
   type LayoutMetrics,
@@ -22,7 +23,6 @@ import {
   buildSidebarItems,
   filterSessions,
   folderLabel,
-  isSessionRunning,
   loadSessionCatalog,
   loadUiState,
   moveProjectInOrder,
@@ -257,19 +257,25 @@ export class CommandCenterApp {
       }, this.opts.pollIntervalMs);
     }
 
-    // Spinner tick for working sessions
+    // Spinner tick for actively working sessions (paused question/approval sessions stay static)
     this.spinnerTimer = setInterval(() => {
       if (!this.running) return;
       let hasWorking = false;
-      for (const pty of this.getLivePtys().values()) {
-        if (pty.runState === "working" || pty.runState === "starting") {
+      const livePtys = this.getLivePtys();
+      const checkedIds = new Set<string>();
+      for (const s of [...this.tempSessions, ...this.catalog]) {
+        if (s.archived) continue;
+        checkedIds.add(s.id);
+        const eff = effectiveSessionState(s, livePtys.get(s.id), false).state;
+        if (eff === "working" || eff === "starting") {
           hasWorking = true;
           break;
         }
       }
       if (!hasWorking) {
-        for (const s of this.catalog) {
-          if (!s.archived && isSessionRunning(s)) {
+        for (const [id, pty] of livePtys.entries()) {
+          if (checkedIds.has(id)) continue;
+          if (pty.runState === "working" || pty.runState === "starting") {
             hasWorking = true;
             break;
           }

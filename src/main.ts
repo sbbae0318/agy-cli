@@ -10,12 +10,12 @@ import {
 } from "./daemon-client.ts";
 import { defaultDaemonSocketPath } from "./daemon-protocol.ts";
 import { AgyDaemon } from "./daemon.ts";
+import { effectiveSessionState } from "./renderer.ts";
 import {
   defaultAgyDataDir,
   defaultCwdMapPath,
   defaultUiStatePath,
   formatRelativeAge,
-  isSessionRunning,
   loadSessionCatalog,
   loadUiState,
 } from "./store.ts";
@@ -333,7 +333,17 @@ function printSessionTable(opts: AppOptions): void {
       `ID`
   );
   for (const s of sessions) {
-    const st = isSessionRunning(s) ? "◐" : "·";
+    const eff = effectiveSessionState(s, undefined, false);
+    const st =
+      eff.state === "blocked"
+        ? eff.blockedKind === "question"
+          ? "?"
+          : "!"
+        : eff.state === "working"
+          ? "◐"
+          : eff.unread
+            ? "•"
+            : "·";
     const row =
       `  ${padRightDisplay(s.folder, folderW, ".")} | ` +
       `${padRightDisplay(s.title, titleW)}  ` +
@@ -405,7 +415,11 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       console.log(`  Web UI     : ${status.web.url}`);
     }
     for (const s of status.liveSessions) {
-      console.log(`    - [${s.runState}] ${s.folder} | ${s.title} (${s.id.slice(0, 8)})`);
+      const stateTag =
+        s.runState === "blocked" && s.blockedKind && s.blockedKind !== "other"
+          ? `blocked:${s.blockedKind}`
+          : s.runState;
+      console.log(`    - [${stateTag}] ${s.folder} | ${s.title} (${s.id.slice(0, 8)})`);
     }
     return;
   }

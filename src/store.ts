@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, normalize } from "node:path";
-import type { GroupMode, SessionRecord, SidebarItem } from "./types.ts";
+import type { BlockedKind, GroupMode, SessionRecord, SidebarItem } from "./types.ts";
 
 export interface AnnotationInfo {
   title: string;
@@ -495,6 +495,240 @@ export function isSessionRunning(
   );
 }
 
+export function isSessionWaiting(
+  session: Pick<SessionRecord, "dbStatus" | "waitingStepCount" | "waitingSubagentCount">
+): boolean {
+  return (
+    (session.waitingStepCount ?? 0) > 0 ||
+    (session.waitingSubagentCount ?? 0) > 0 ||
+    isDbStatusBlocked(session.dbStatus)
+  );
+}
+
+function isSpecificBlockedKind(kind: BlockedKind | undefined): boolean {
+  return kind === "question" || kind === "permission" || kind === "auth";
+}
+
+/**
+ * Pick a blocked kind giving priority to `primary` when specific, otherwise
+ * enriching from `fallback` (e.g., OSC 7501 kind or DB waiting_steps kind).
+ */
+export function mergeBlockedKinds(
+  primary: BlockedKind | undefined,
+  fallback: BlockedKind | undefined
+): BlockedKind {
+  if (isSpecificBlockedKind(primary)) return primary!;
+  if (isSpecificBlockedKind(fallback)) return fallback!;
+  return primary || fallback || "";
+}
+
+const SIBLING_KIND_RANK: Record<BlockedKind, number> = {
+  "": 0,
+  other: 1,
+  permission: 2,
+  auth: 3,
+  question: 4,
+};
+
+function combineSiblingBlockedKinds(a: BlockedKind, b: BlockedKind): BlockedKind {
+  return SIBLING_KIND_RANK[b] > SIBLING_KIND_RANK[a] ? b : a;
+}
+
+function readPbVarint(
+  buf: Uint8Array,
+  start: number,
+  end: number
+): { value: number; next: number } | null {
+  let pos = start;
+  let value = 0;
+  let mult = 1;
+  let count = 0;
+  while (pos < end && count < 10) {
+    const b = buf[pos++]!;
+    // Keep JS safe-integer math for the first 7 bytes (tags, lengths, enums are small)
+    if (count < 7) {
+      value += (b & 0x7f) * mult;
+      mult *= 128;
+    }
+    count++;
+    if ((b & 0x80) === 0) {
+      return { value, next: pos };
+    }
+  }
+  return null;
+}
+
+function scanPbFields(
+  buf: Uint8Array,
+  start: number,
+  end: number,
+  onField: (fieldNum: number, wireType: number, valOrStart: number, valEnd: number) => void
+): void {
+  let pos = start;
+  while (pos < end) {
+    const tag = readPbVarint(buf, pos, end);
+    if (!tag || tag.value <= 0) break;
+    pos = tag.next;
+    const wireType = tag.value & 7;
+    const fieldNum = Math.floor(tag.value / 8);
+    if (wireType === 0) {
+      const v = readPbVarint(buf, pos, end);
+      if (!v) break;
+      pos = v.next;
+      onField(fieldNum, 0, v.value, v.next);
+    } else if (wireType === 1) {
+      if (pos + 8 > end) break;
+      onField(fieldNum, 1, pos, pos + 8);
+      pos += 8;
+    } else if (wireType === 2) {
+      const len = readPbVarint(buf, pos, end);
+      if (!len || len.value < 0 || pos + len.value > end) break;
+      const valStart = len.next;
+      const valEnd = valStart + len.value;
+      pos = valEnd;
+      onField(fieldNum, 2, valStart, valEnd);
+    } else if (wireType === 5) {
+      if (pos + 4 > end) break;
+      onField(fieldNum, 5, pos, pos + 4);
+      pos += 4;
+    } else {
+      break;
+    }
+  }
+}
+
+const CORTEX_STEP_TYPE_ASK_QUESTION = 138;
+const CORTEX_STEP_STATUS_UNSPECIFIED = 0;
+const CORTEX_STEP_STATUS_PENDING = 1;
+const CORTEX_STEP_STATUS_WAITING = 9;
+
+function classifyRequestedInteraction(
+  buf: Uint8Array,
+  start: number,
+  end: number
+): BlockedKind {
+  let kind: BlockedKind = "";
+  scanPbFields(buf, start, end, (fieldNum, wireType) => {
+    if (wireType !== 2) return;
+    // RequestedInteraction: f22 = ask_question, f20 = elicitation
+    if (fieldNum === 22 || fieldNum === 20) {
+      kind = combineSiblingBlockedKinds(kind, "question");
+    } else if (
+      fieldNum === 19 || // file_permission
+      fieldNum === 21 || // permission
+      fieldNum === 23 || // approval_interaction
+      (fieldNum >= 2 && fieldNum <= 18) // deploy, run_command, browser_*, mcp, etc.
+    ) {
+      kind = combineSiblingBlockedKinds(kind, "permission");
+    }
+  });
+  return kind;
+}
+
+function genericStepHasQuestionsArg(buf: Uint8Array, start: number, end: number): boolean {
+  let found = false;
+  const decoder = new TextDecoder();
+  scanPbFields(buf, start, end, (fieldNum, wireType, vStart, vEnd) => {
+    if (found || fieldNum !== 1 || wireType !== 2) return;
+    // Map entry ArgsEntry: f1 = key (string)
+    scanPbFields(buf, vStart, vEnd, (kField, kWire, kStart, kEnd) => {
+      if (kField === 1 && kWire === 2 && kEnd - kStart === 9) {
+        if (decoder.decode(buf.subarray(kStart, kEnd)) === "questions") {
+          found = true;
+        }
+      }
+    });
+  });
+  return found;
+}
+
+function classifyWaitingStep(
+  buf: Uint8Array,
+  start: number,
+  end: number
+): BlockedKind | null {
+  let stepType = 0;
+  let hasStatus = false;
+  let stepStatus = 0;
+  let interactionKind: BlockedKind = "";
+  let hasAskQuestionField = false;
+  let hasGenericQuestions = false;
+
+  scanPbFields(buf, start, end, (fieldNum, wireType, valOrStart, valEnd) => {
+    if (fieldNum === 1 && wireType === 0) {
+      stepType = valOrStart;
+    } else if (fieldNum === 4 && wireType === 0) {
+      hasStatus = true;
+      stepStatus = valOrStart;
+    } else if (fieldNum === 56 && wireType === 2) {
+      interactionKind = combineSiblingBlockedKinds(
+        interactionKind,
+        classifyRequestedInteraction(buf, valOrStart, valEnd)
+      );
+    } else if (fieldNum === 154 && wireType === 2) {
+      hasAskQuestionField = true;
+    } else if (fieldNum === 140 && wireType === 2) {
+      if (genericStepHasQuestionsArg(buf, valOrStart, valEnd)) {
+        hasGenericQuestions = true;
+      }
+    }
+  });
+
+  if (
+    hasStatus &&
+    stepStatus !== CORTEX_STEP_STATUS_WAITING &&
+    stepStatus !== CORTEX_STEP_STATUS_PENDING &&
+    stepStatus !== CORTEX_STEP_STATUS_UNSPECIFIED
+  ) {
+    return null;
+  }
+
+  if (interactionKind) return interactionKind;
+  if (stepType === CORTEX_STEP_TYPE_ASK_QUESTION || hasAskQuestionField || hasGenericQuestions) {
+    return "question";
+  }
+  return "other";
+}
+
+/**
+ * Decode `CascadeTrajectorySummary.waiting_steps` (field 8) directly from the SQLite
+ * `raw_summary` protobuf blob. Distinguishes user-question prompts (`ask_question` /
+ * `elicitation`) from tool-approval/permission prompts even when `status` is
+ * `CASCADE_RUN_STATUS_RUNNING` and no live PTY is attached.
+ */
+export function parseRawSummaryWaitingInfo(
+  rawSummary: Uint8Array | Buffer | null | undefined
+): { waitingStepCount: number; waitingKind: BlockedKind } {
+  if (!rawSummary || rawSummary.byteLength === 0) {
+    return { waitingStepCount: 0, waitingKind: "" };
+  }
+  const buf =
+    rawSummary instanceof Uint8Array ? rawSummary : new Uint8Array(rawSummary);
+  let waitingStepCount = 0;
+  let waitingKind: BlockedKind = "";
+
+  scanPbFields(buf, 0, buf.byteLength, (fieldNum, wireType, valStart, valEnd) => {
+    if (fieldNum !== 8 || wireType !== 2) return;
+    // CortexTrajectoryStepWithIndex: f1 = step (.gemini_coder.Step)
+    let foundStep = false;
+    scanPbFields(buf, valStart, valEnd, (wField, wWire, sStart, sEnd) => {
+      if (wField !== 1 || wWire !== 2) return;
+      foundStep = true;
+      const stepKind = classifyWaitingStep(buf, sStart, sEnd);
+      if (stepKind !== null) {
+        waitingStepCount += 1;
+        waitingKind = combineSiblingBlockedKinds(waitingKind, stepKind);
+      }
+    });
+    if (!foundStep && valEnd > valStart) {
+      waitingStepCount += 1;
+      waitingKind = combineSiblingBlockedKinds(waitingKind, "other");
+    }
+  });
+
+  return { waitingStepCount, waitingKind };
+}
+
 /**
  * Load AGY conversation catalog from local disk (`conversation_summaries.db`,
  * `annotations/*.pbtxt`, `history.jsonl`, and `~/.cache/agy-statusline/cwd-map.json`).
@@ -551,6 +785,7 @@ export function loadSessionCatalog(opts: LoadCatalogOptions = {}): SessionRecord
     nesting_depth: number | null;
     not_fully_idle: number | null;
     killed: number | null;
+    raw_summary: Uint8Array | Buffer | null;
   }
 
   const rows: DbRow[] = [];
@@ -563,7 +798,9 @@ export function loadSessionCatalog(opts: LoadCatalogOptions = {}): SessionRecord
         .query<{ name: string }, []>(`PRAGMA table_info(conversation_summaries)`)
         .all();
       const hasKilledCol = colsInfo.some((c) => c.name === "killed");
+      const hasRawSummaryCol = colsInfo.some((c) => c.name === "raw_summary");
       const killedSelect = hasKilledCol ? "killed" : "0 AS killed";
+      const rawSummarySelect = hasRawSummaryCol ? "raw_summary" : "NULL AS raw_summary";
 
       const query = db.query<DbRow, []>(`
         SELECT
@@ -577,7 +814,8 @@ export function loadSessionCatalog(opts: LoadCatalogOptions = {}): SessionRecord
           parent_conversation_id,
           nesting_depth,
           not_fully_idle,
-          ${killedSelect}
+          ${killedSelect},
+          ${rawSummarySelect}
         FROM conversation_summaries
         ORDER BY last_modified_time DESC
       `);
@@ -623,13 +861,26 @@ export function loadSessionCatalog(opts: LoadCatalogOptions = {}): SessionRecord
     }
   }
 
-  // Propagate active/running descendant subagents up to all ancestor conversations
+  // Parse per-row waiting_steps from raw_summary & propagate active/waiting descendant subagents
+  const ownWaitingById = new Map<string, { count: number; kind: BlockedKind }>();
   const activeSubagentCountById = new Map<string, number>();
+  const waitingSubagentCountById = new Map<string, number>();
+  const waitingSubagentKindById = new Map<string, BlockedKind>();
+
   for (const r of rows) {
     if (!r.conversation_id) continue;
     if (Boolean(r.killed)) continue;
-    const childActive = isDbStatusRunning(r.status) || Boolean(r.not_fully_idle);
-    if (!childActive) continue;
+    const rowActive =
+      isDbStatusRunning(r.status) || Boolean(r.not_fully_idle) || isDbStatusBlocked(r.status);
+    if (!rowActive) continue;
+
+    const waitingInfo = parseRawSummaryWaitingInfo(r.raw_summary);
+    const rowWaiting = waitingInfo.waitingStepCount > 0 || isDbStatusBlocked(r.status);
+    if (rowWaiting) {
+      const count = Math.max(1, waitingInfo.waitingStepCount);
+      const kind: BlockedKind = waitingInfo.waitingKind || "other";
+      ownWaitingById.set(r.conversation_id, { count, kind });
+    }
 
     const visited = new Set<string>([r.conversation_id]);
     let curParent = parentById.get(r.conversation_id);
@@ -639,6 +890,17 @@ export function loadSessionCatalog(opts: LoadCatalogOptions = {}): SessionRecord
         curParent,
         (activeSubagentCountById.get(curParent) ?? 0) + 1
       );
+      if (rowWaiting) {
+        waitingSubagentCountById.set(
+          curParent,
+          (waitingSubagentCountById.get(curParent) ?? 0) + 1
+        );
+        const childKind = ownWaitingById.get(r.conversation_id)?.kind ?? "other";
+        waitingSubagentKindById.set(
+          curParent,
+          combineSiblingBlockedKinds(waitingSubagentKindById.get(curParent) ?? "", childKind)
+        );
+      }
       curParent = parentById.get(curParent);
     }
   }
@@ -722,6 +984,12 @@ export function loadSessionCatalog(opts: LoadCatalogOptions = {}): SessionRecord
       continue;
     }
 
+    const ownWaiting = ownWaitingById.get(id);
+    const waitingSubagentCount = waitingSubagentCountById.get(id) ?? 0;
+    const waitingSubagentKind = waitingSubagentKindById.get(id) ?? "";
+    const waitingStepCount = (ownWaiting?.count ?? 0) + waitingSubagentCount;
+    const waitingKind = mergeBlockedKinds(ownWaiting?.kind ?? "", waitingSubagentKind);
+
     records.push({
       id,
       rawTitle: rawTitleCandidate,
@@ -740,6 +1008,9 @@ export function loadSessionCatalog(opts: LoadCatalogOptions = {}): SessionRecord
       dbStatus: row.status ?? "",
       notFullyIdle: !Boolean(row.killed) && Boolean(row.not_fully_idle),
       activeSubagentCount: activeSubagentCountById.get(id) ?? 0,
+      waitingStepCount,
+      waitingKind,
+      waitingSubagentCount,
       isInteractive,
     });
   }

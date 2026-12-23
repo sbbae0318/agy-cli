@@ -8,6 +8,8 @@ export type PtyRunState =
   | "error"
   | "exited";
 
+export type BlockedKind = "" | "question" | "permission" | "auth" | "other";
+
 export interface SessionRecord {
   /** Conversation UUID */
   id: string;
@@ -43,6 +45,12 @@ export interface SessionRecord {
   notFullyIdle: boolean;
   /** Number of currently running/active descendant subagents under this session */
   activeSubagentCount: number;
+  /** Number of active waiting steps (own + non-killed descendant subagents) from DB raw_summary */
+  waitingStepCount?: number;
+  /** Classified reason why the session is waiting for user input */
+  waitingKind?: BlockedKind;
+  /** Number of non-killed descendant subagents currently waiting on user input/approval */
+  waitingSubagentCount?: number;
   /** Whether this is an interactive top-level conversation (vs subagent/workflow) */
   isInteractive: boolean;
   /** Whether this is a locally spawned brand-new PTY session not yet matched to an ID */
@@ -69,11 +77,15 @@ export interface PtyRenderView {
   key: string;
   cwd: string;
   runState: PtyRunState;
+  blockedKind?: BlockedKind;
   liveTitle: string;
   unread: boolean;
   cursorVisible: boolean;
   scrollOffset: number;
   exitCode: number | null;
+  hasOsc7501?: boolean;
+  osc7501UpdatedAtMs?: number;
+  osc7501ClearedBlockedAtMs?: number;
   bridgeConfirmedIdle?: boolean;
   bridgeUpdatedAtMs?: number;
   isRunning(): boolean;

@@ -69,6 +69,7 @@ export const WEB_UI_HTML = `<!doctype html>
     --green: #3fb950;
     --yellow: #d29922;
     --red: #f85149;
+    --magenta: #f778ba;
     --purple: #bc8cff;
     --mono: ui-monospace, "SFMono-Regular", "JetBrains Mono", "D2Coding", Menlo, Consolas, monospace;
   }
@@ -128,6 +129,7 @@ export const WEB_UI_HTML = `<!doctype html>
   .sess-row.active { background: var(--bg-sel); border-color: #388bfd66; }
   .sess-glyph { width: 16px; text-align: center; font-size: 13px; flex-shrink: 0; }
   .g-blocked { color: var(--red); font-weight: 800; }
+  .g-question { color: var(--magenta); font-weight: 800; }
   .g-working { color: var(--yellow); }
   .g-done, .g-unread { color: var(--cyan); }
   .g-idle { color: var(--green); }
@@ -267,6 +269,8 @@ export const WEB_UI_HTML = `<!doctype html>
   .badge-open { color: var(--green); border: 1px solid #23863688; }
   .badge-mkdir { color: var(--yellow); border: 1px solid #9e6a0388; }
   .badge-dir { color: var(--cyan); }
+  .badge-question { color: var(--magenta); border: 1px solid #f778ba66; }
+  .badge-blocked { color: var(--red); border: 1px solid #f8514966; }
 
   /* Toast */
   .toast {
@@ -548,13 +552,39 @@ export const WEB_UI_HTML = `<!doctype html>
         renderTopbar();
       } else if (msg.type === "frame") {
         if (msg.sessionId !== state.activeSessionId) return;
+        const p = state.ptys.get(msg.sessionId);
+        let statusChanged = false;
+        if (p && msg.runState) {
+          if (p.runState !== msg.runState) {
+            p.runState = msg.runState;
+            statusChanged = true;
+          }
+          if (msg.blockedKind !== undefined && p.blockedKind !== msg.blockedKind) {
+            p.blockedKind = msg.blockedKind;
+            statusChanged = true;
+          }
+        }
         state.frameRows = msg.rowsHtml || [];
         state.scrollOffset = msg.scrollOffset || 0;
         renderTerminalFull();
+        if (statusChanged) { renderSidebar(); renderTopbar(); }
       } else if (msg.type === "frame-diff") {
         if (msg.sessionId !== state.activeSessionId) return;
+        const p = state.ptys.get(msg.sessionId);
+        let statusChanged = false;
+        if (p && msg.runState) {
+          if (p.runState !== msg.runState) {
+            p.runState = msg.runState;
+            statusChanged = true;
+          }
+          if (msg.blockedKind !== undefined && p.blockedKind !== msg.blockedKind) {
+            p.blockedKind = msg.blockedKind;
+            statusChanged = true;
+          }
+        }
         state.scrollOffset = msg.scrollOffset || 0;
         patchTerminalRows(msg.changes || [], msg.rows);
+        if (statusChanged) { renderSidebar(); renderTopbar(); }
       } else if (msg.type === "session-opened") {
         state.activeSessionId = msg.sessionId;
         state.frameRows = [];
@@ -590,8 +620,23 @@ export const WEB_UI_HTML = `<!doctype html>
     });
   }
 
+  function isSpecificKind(k) {
+    return k === "question" || k === "permission" || k === "auth";
+  }
+
+  function mergeKinds(primary, fallback) {
+    if (isSpecificKind(primary)) return primary;
+    if (isSpecificKind(fallback)) return fallback;
+    return primary || fallback || "";
+  }
+
   function glyphFor(s, pty) {
     const unreadReply = !s.archived && s.lastReplyAtMs > 0 && s.lastReadAtMs > 0 && s.lastReplyAtMs > s.lastReadAtMs + 3000;
+    const dbBlocked =
+      (s.waitingStepCount || 0) > 0 ||
+      (s.waitingSubagentCount || 0) > 0 ||
+      /WAITING|BLOCKED/i.test(s.dbStatus || "");
+    const dbKind = s.waitingKind || (dbBlocked ? "other" : "");
     const dbRunning =
       s.dbStatus === "CASCADE_RUN_STATUS_RUNNING" ||
       Boolean(s.notFullyIdle) ||
@@ -599,23 +644,74 @@ export const WEB_UI_HTML = `<!doctype html>
     const staleDbRunning =
       Boolean(pty && pty.bridgeConfirmedIdle) &&
       (s.activeSubagentCount || 0) === 0 &&
+      (s.waitingSubagentCount || 0) === 0 &&
       ((pty && pty.bridgeUpdatedAtMs) || 0) > (s.updatedAtMs || 0) + 2000;
-    let st = pty ? pty.runState : (dbRunning ? "working" : "detached");
-    if ((st === "idle" || st === "done") && dbRunning && !staleDbRunning) st = "working";
+    const oscSupersedesDbBlocked =
+      Boolean(pty && pty.hasOsc7501) &&
+      pty.runState !== "blocked" &&
+      (s.waitingSubagentCount || 0) === 0 &&
+      ((pty && pty.osc7501ClearedBlockedAtMs) || 0) > (s.updatedAtMs || 0);
+
+    let st;
+    let blockedKind = "";
+    if (pty) {
+      st = pty.runState;
+      if (st === "blocked") {
+        blockedKind = mergeKinds(pty.blockedKind, dbKind) || "other";
+      } else if (
+        (st === "idle" || st === "done" || st === "working" || st === "starting") &&
+        dbBlocked &&
+        !oscSupersedesDbBlocked
+      ) {
+        st = "blocked";
+        blockedKind = dbKind || "other";
+      } else if ((st === "idle" || st === "done") && dbRunning && !staleDbRunning) {
+        st = "working";
+      }
+    } else if (dbBlocked) {
+      st = "blocked";
+      blockedKind = dbKind || "other";
+    } else if (dbRunning) {
+      st = "working";
+    } else {
+      st = "detached";
+    }
+
     const unread = (pty && pty.unread) || unreadReply || s.markedUnread;
-    if (st === "blocked") return { ch: "!", cls: "g-blocked", unread: true };
-    if (st === "working" || st === "starting") return { ch: "◐", cls: "g-working", unread };
-    if (st === "error") return { ch: "✕", cls: "g-blocked", unread: true };
-    if (st === "done" || (st === "idle" && unread)) return { ch: "★", cls: "g-done", unread: true };
-    if (st === "idle") return { ch: "●", cls: "g-idle", unread: false };
-    if (unread) return { ch: "•", cls: "g-unread", unread: true };
-    return { ch: "·", cls: "g-detached", unread: false };
+    if (st === "blocked") {
+      if (blockedKind === "question") {
+        return { ch: "?", cls: "g-question", label: "Waiting for answer", unread: true, state: st, blockedKind };
+      }
+      const lbl = blockedKind === "auth" ? "Needs sign-in" : "Needs approval";
+      return { ch: "!", cls: "g-blocked", label: lbl, unread: true, state: st, blockedKind };
+    }
+    if (st === "working" || st === "starting") return { ch: "◐", cls: "g-working", label: "Working", unread, state: st, blockedKind: "" };
+    if (st === "error") return { ch: "✕", cls: "g-blocked", label: "Error", unread: true, state: st, blockedKind: "" };
+    if (st === "done" || (st === "idle" && unread)) return { ch: "★", cls: "g-done", label: "Done (unread)", unread: true, state: st, blockedKind: "" };
+    if (st === "idle") return { ch: "●", cls: "g-idle", label: "Live (idle)", unread: false, state: st, blockedKind: "" };
+    if (unread) return { ch: "•", cls: "g-unread", label: "Unread reply", unread: true, state: st, blockedKind: "" };
+    return { ch: "·", cls: "g-detached", label: "Idle (detached)", unread: false, state: st, blockedKind: "" };
   }
 
   function renderSidebar() {
     const liveCount = Array.from(state.ptys.values()).filter((p) => p.runState !== "exited").length;
     const hiddenCount = state.catalog.filter((s) => s.archived).length;
-    $("live-pill").textContent = "●" + liveCount;
+    let questionCount = 0;
+    let approvalCount = 0;
+    for (const s of [...state.tempSessions, ...state.catalog.filter((x) => !x.archived)]) {
+      const g = glyphFor(s, state.ptys.get(s.id));
+      if (g.state === "blocked") {
+        if (g.blockedKind === "question") questionCount++;
+        else approvalCount++;
+      }
+    }
+    const pillEl = $("live-pill");
+    const pillParts = [];
+    if (approvalCount > 0) pillParts.push("!" + approvalCount);
+    if (questionCount > 0) pillParts.push("?" + questionCount);
+    pillParts.push("●" + liveCount);
+    pillEl.textContent = pillParts.join(" ");
+    pillEl.className = "badge" + (approvalCount > 0 ? " badge-blocked" : questionCount > 0 ? " badge-question" : "");
     $("tab-hidden").textContent = "Hidden (" + hiddenCount + ")";
     $("tab-flat").classList.toggle("btn-active", !state.showHidden && state.groupMode === "flat");
     $("tab-grouped").classList.toggle("btn-active", !state.showHidden && state.groupMode === "grouped");
@@ -642,7 +738,7 @@ export const WEB_UI_HTML = `<!doctype html>
       const rdStr = relAge(s.lastReadAtMs);
 
       row.innerHTML =
-        '<div class="sess-glyph ' + g.cls + '">' + g.ch + '</div>' +
+        '<div class="sess-glyph ' + g.cls + '"></div>' +
         '<div class="sess-main">' +
           '<div class="sess-top"><div class="sess-title"></div></div>' +
           '<div class="sess-sub">' +
@@ -652,6 +748,9 @@ export const WEB_UI_HTML = `<!doctype html>
         '</div>' +
         '<div class="sess-row-btns"></div>';
 
+      const glyphEl = row.querySelector(".sess-glyph");
+      glyphEl.textContent = g.ch;
+      glyphEl.title = g.label || "";
       row.querySelector(".sess-title").textContent = title;
       const subTag = (s.activeSubagentCount || 0) > 0 ? " · sub:" + s.activeSubagentCount : "";
       row.querySelector(".sess-folder").textContent = (s.folder || "~") + subTag;
@@ -784,8 +883,13 @@ export const WEB_UI_HTML = `<!doctype html>
     if (rec) {
       elWelcome.style.display = "none";
       elTerm.style.display = "block";
+      const g = glyphFor(rec, pty);
+      const waitTag =
+        g.state === "blocked"
+          ? " · " + g.ch + " " + g.label
+          : "";
       $("top-title").textContent = (rec.isNewTemp && pty && pty.liveTitle) ? pty.liveTitle : rec.title;
-      $("top-sub").textContent = (rec.folder || "~") + (rec.cwd ? " · " + rec.cwd : "");
+      $("top-sub").textContent = (rec.folder || "~") + (rec.cwd ? " · " + rec.cwd : "") + waitTag;
       $("btn-stop").style.display = pty && pty.runState !== "exited" ? "inline-flex" : "none";
     } else {
       elWelcome.style.display = "flex";

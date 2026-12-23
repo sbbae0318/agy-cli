@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { UiState } from "./store.ts";
-import type { PtyRenderView, PtyRunState, SessionRecord } from "./types.ts";
+import type { BlockedKind, PtyRenderView, PtyRunState, SessionRecord } from "./types.ts";
 
 export function defaultDaemonSocketPath(homeDir = homedir()): string {
   const envSock = process.env.AGY_CC_SOCKET;
@@ -17,6 +17,7 @@ export interface PtySummary {
   key: string;
   cwd: string;
   runState: PtyRunState;
+  blockedKind?: BlockedKind;
   liveTitle: string;
   unread: boolean;
   cursorVisible: boolean;
@@ -26,6 +27,9 @@ export interface PtySummary {
   rows: number;
   mouseTrackingMode: string;
   bracketedPasteMode: boolean;
+  hasOsc7501?: boolean;
+  osc7501UpdatedAtMs?: number;
+  osc7501ClearedBlockedAtMs?: number;
   bridgeConfirmedIdle?: boolean;
   bridgeUpdatedAtMs?: number;
 }
@@ -40,6 +44,7 @@ export interface PtyFrameData {
   cursorVisible: boolean;
   scrollOffset: number;
   runState: PtyRunState;
+  blockedKind?: BlockedKind;
   mouseTrackingMode: string;
   bracketedPasteMode: boolean;
 }
@@ -56,7 +61,14 @@ export interface DaemonStatusInfo {
   pid: number;
   startedAtMs: number;
   liveCount: number;
-  liveSessions: Array<{ id: string; folder: string; title: string; runState: PtyRunState; cwd: string }>;
+  liveSessions: Array<{
+    id: string;
+    folder: string;
+    title: string;
+    runState: PtyRunState;
+    blockedKind?: BlockedKind;
+    cwd: string;
+  }>;
   clientsCount: number;
   web?: DaemonWebInfo | null;
 }
@@ -140,11 +152,15 @@ export class RemotePtyProxy implements PtyRenderView {
   key: string;
   cwd: string;
   runState: PtyRunState;
+  blockedKind: BlockedKind;
   liveTitle: string;
   unread: boolean;
   cursorVisible: boolean;
   scrollOffset: number;
   exitCode: number | null;
+  hasOsc7501: boolean;
+  osc7501UpdatedAtMs: number;
+  osc7501ClearedBlockedAtMs: number;
   bridgeConfirmedIdle: boolean;
   bridgeUpdatedAtMs: number;
   cols: number;
@@ -159,11 +175,15 @@ export class RemotePtyProxy implements PtyRenderView {
     this.key = summary.key;
     this.cwd = summary.cwd;
     this.runState = summary.runState;
+    this.blockedKind = summary.blockedKind ?? "";
     this.liveTitle = summary.liveTitle;
     this.unread = summary.unread;
     this.cursorVisible = summary.cursorVisible;
     this.scrollOffset = summary.scrollOffset;
     this.exitCode = summary.exitCode;
+    this.hasOsc7501 = Boolean(summary.hasOsc7501);
+    this.osc7501UpdatedAtMs = summary.osc7501UpdatedAtMs ?? 0;
+    this.osc7501ClearedBlockedAtMs = summary.osc7501ClearedBlockedAtMs ?? 0;
     this.bridgeConfirmedIdle = Boolean(summary.bridgeConfirmedIdle);
     this.bridgeUpdatedAtMs = summary.bridgeUpdatedAtMs ?? 0;
     this.cols = summary.cols;
@@ -176,11 +196,15 @@ export class RemotePtyProxy implements PtyRenderView {
     this.key = summary.key;
     this.cwd = summary.cwd;
     this.runState = summary.runState;
+    this.blockedKind = summary.blockedKind ?? "";
     this.liveTitle = summary.liveTitle;
     this.unread = summary.unread;
     this.cursorVisible = summary.cursorVisible;
     this.scrollOffset = summary.scrollOffset;
     this.exitCode = summary.exitCode;
+    this.hasOsc7501 = Boolean(summary.hasOsc7501);
+    this.osc7501UpdatedAtMs = summary.osc7501UpdatedAtMs ?? 0;
+    this.osc7501ClearedBlockedAtMs = summary.osc7501ClearedBlockedAtMs ?? 0;
     this.bridgeConfirmedIdle = Boolean(summary.bridgeConfirmedIdle);
     this.bridgeUpdatedAtMs = summary.bridgeUpdatedAtMs ?? 0;
     this.cols = summary.cols;
@@ -198,6 +222,11 @@ export class RemotePtyProxy implements PtyRenderView {
     this.cursorVisible = frame.cursorVisible;
     this.scrollOffset = frame.scrollOffset;
     this.runState = frame.runState;
+    if (frame.blockedKind !== undefined) {
+      this.blockedKind = frame.blockedKind;
+    } else if (frame.runState !== "blocked") {
+      this.blockedKind = "";
+    }
     this.mouseTrackingMode = frame.mouseTrackingMode;
     this.bracketedPasteMode = frame.bracketedPasteMode;
   }

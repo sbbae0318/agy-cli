@@ -44,8 +44,9 @@ A **PTY-embedded Command Center TUI** for Google Antigravity CLI (`agy`) — bro
   - **Separate Reply (`REP`) and Read (`RD`) timers**: `REP` tracks the session's actual last agent reply (`transcript.jsonl` `PLANNER_RESPONSE`), while `RD` tracks when you last viewed/checked the session (`annotations/*.pbtxt` `last_user_view_time` + `~/.cache/agy-cc/state.json`). Viewing a session only updates `RD` and never resets `REP` or scrambles sort order; unread replies (`REP` newer than `RD`) are highlighted automatically.
   - **Live sidebar resizing**: Drag the `│` vertical divider with the mouse, or resize from anywhere with `Alt+-` / `Alt+=` (`Shift+Alt+←/→`, `Ctrl+Alt+←/→`), or `[` / `]` / `=` in the sidebar — persisted automatically in `~/.cache/agy-cc/state.json`.
 - **Live session status indicators**:
-  - `!` (red): Needs you / blocked (via OSC 7501)
-  - `◐` (yellow spinner): Working / running
+  - `?` (magenta): Waiting for your answer (clarifying question / `ask_question` via OSC 7501 or DB `waiting_steps`)
+  - `!` (red): Needs approval / sign-in (tool permission, command confirmation, or auth via OSC 7501, statusLine bridge, or DB `waiting_steps`)
+  - `◐` (yellow spinner): Working / running (active turn, background task, or running subagents)
   - `★` (cyan): Unread output or completed in background
   - `●` (green): Live attached PTY (idle/ready)
   - `·` (dim): Saved session on disk (auto-spawns `agy -r <id>` in its workspace directory on demand)

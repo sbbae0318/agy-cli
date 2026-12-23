@@ -140,6 +140,7 @@ export function startWebServer(
             cursorVisible: pty.cursorVisible,
             scrollOffset: pty.scrollOffset,
             runState: pty.runState,
+            blockedKind: pty.blockedKind || "",
           })
         );
       } catch {
@@ -164,6 +165,7 @@ export function startWebServer(
           cursorVisible: pty.cursorVisible,
           scrollOffset: pty.scrollOffset,
           runState: pty.runState,
+          blockedKind: pty.blockedKind || "",
         })
       );
     } catch {

@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import type { PtyRunState } from "./types.ts";
+import type { BlockedKind, PtyRunState } from "./types.ts";
 
 export interface PtyBridgeSnapshot {
   ptyId: string;
@@ -19,6 +19,7 @@ export interface PtyBridgeSnapshot {
   agentState: string;
   toolConfirmationPending: boolean;
   runningSubagents: number;
+  waitingSubagents: number;
   taskCount: number;
   /** Epoch milliseconds when snapshot was written */
   tsMs: number;
@@ -97,6 +98,10 @@ export function readPtyBridgeSnapshot(statePath: string): PtyBridgeSnapshot | nu
       typeof raw.runningSubagents === "number" && Number.isFinite(raw.runningSubagents)
         ? Math.max(0, Math.floor(raw.runningSubagents))
         : 0;
+    const waitingSubagents =
+      typeof raw.waitingSubagents === "number" && Number.isFinite(raw.waitingSubagents)
+        ? Math.max(0, Math.floor(raw.waitingSubagents))
+        : 0;
     const taskCount =
       typeof raw.taskCount === "number" && Number.isFinite(raw.taskCount)
         ? Math.max(0, Math.floor(raw.taskCount))
@@ -110,6 +115,7 @@ export function readPtyBridgeSnapshot(statePath: string): PtyBridgeSnapshot | nu
       agentState,
       toolConfirmationPending,
       runningSubagents,
+      waitingSubagents,
       taskCount,
       tsMs,
     };
@@ -118,8 +124,46 @@ export function readPtyBridgeSnapshot(statePath: string): PtyBridgeSnapshot | nu
   }
 }
 
+export function normalizeBlockedKind(raw: string | null | undefined): BlockedKind {
+  const s = (raw ?? "").trim().toLowerCase();
+  if (!s) return "";
+  if (
+    s === "question" ||
+    s === "asking" ||
+    s === "ask_question" ||
+    s === "elicitation" ||
+    s === "input"
+  ) {
+    return "question";
+  }
+  if (
+    s === "permission" ||
+    s === "approval" ||
+    s === "confirm" ||
+    s === "confirmation" ||
+    s === "tool_confirmation"
+  ) {
+    return "permission";
+  }
+  if (s === "auth" || s === "login" || s === "signin" || s === "sign_in") {
+    return "auth";
+  }
+  return "other";
+}
+
 export function bridgeSnapshotToRunState(snap: PtyBridgeSnapshot): PtyRunState | null {
-  if (snap.toolConfirmationPending) return "blocked";
+  if (snap.toolConfirmationPending || snap.waitingSubagents > 0) return "blocked";
+  if (
+    snap.agentState === "waiting" ||
+    snap.agentState === "blocked" ||
+    snap.agentState === "needs_you" ||
+    snap.agentState === "needs_input" ||
+    snap.agentState === "waiting_for_user" ||
+    snap.agentState === "question" ||
+    snap.agentState === "asking"
+  ) {
+    return "blocked";
+  }
   if (snap.agentState === "error" || snap.agentState === "failed") return "error";
   if (
     snap.agentState === "working" ||
@@ -141,11 +185,33 @@ export function bridgeSnapshotToRunState(snap: PtyBridgeSnapshot): PtyRunState |
   return null;
 }
 
+export function bridgeSnapshotToBlockedKind(snap: PtyBridgeSnapshot): BlockedKind {
+  if (snap.agentState === "question" || snap.agentState === "asking") {
+    return "question";
+  }
+  if (snap.toolConfirmationPending || snap.waitingSubagents > 0) {
+    // Leave as generic "other" so OSC 7501 (`kind=question|permission`) or DB
+    // `raw_summary.waiting_steps` can refine question vs permission accurately.
+    return "other";
+  }
+  if (
+    snap.agentState === "waiting" ||
+    snap.agentState === "blocked" ||
+    snap.agentState === "needs_you" ||
+    snap.agentState === "needs_input" ||
+    snap.agentState === "waiting_for_user"
+  ) {
+    return "other";
+  }
+  return "";
+}
+
 export function isBridgeConfirmedIdle(snap: PtyBridgeSnapshot): boolean {
   return (
     (snap.agentState === "idle" || snap.agentState === "ready") &&
     !snap.toolConfirmationPending &&
     snap.runningSubagents === 0 &&
+    snap.waitingSubagents === 0 &&
     snap.taskCount === 0
   );
 }

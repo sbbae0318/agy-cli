@@ -21,6 +21,7 @@ import {
   planPtyRebindings,
   readPtyBridgeSnapshot,
 } from "./pty-tracker.ts";
+import { effectiveSessionState } from "./renderer.ts";
 import {
   folderLabel,
   loadSessionCatalog,
@@ -342,11 +343,15 @@ export class AgyDaemon {
       const rec =
         this.tempSessions.find((s) => s.id === id) ??
         this.catalog.find((s) => s.id === id);
+      const eff = rec
+        ? effectiveSessionState(rec, pty, false)
+        : { state: pty.runState, blockedKind: pty.blockedKind };
       liveSessions.push({
         id,
         folder: rec?.folder ?? folderLabel(pty.cwd),
         title: (rec?.isNewTemp && pty.liveTitle) ? pty.liveTitle : (rec?.title ?? id.slice(0, 8)),
-        runState: pty.runState,
+        runState: eff.state,
+        blockedKind: eff.blockedKind || undefined,
         cwd: pty.cwd,
       });
     }
@@ -366,6 +371,7 @@ export class AgyDaemon {
       key: pty.key,
       cwd: pty.cwd,
       runState: pty.runState,
+      blockedKind: pty.blockedKind || undefined,
       liveTitle: pty.liveTitle,
       unread: pty.unread,
       cursorVisible: pty.cursorVisible,
@@ -375,6 +381,9 @@ export class AgyDaemon {
       rows: sz.rows,
       mouseTrackingMode: pty.getMouseTrackingMode(),
       bracketedPasteMode: pty.isBracketedPasteMode(),
+      hasOsc7501: pty.hasOsc7501,
+      osc7501UpdatedAtMs: pty.osc7501UpdatedAtMs,
+      osc7501ClearedBlockedAtMs: pty.osc7501ClearedBlockedAtMs,
       bridgeConfirmedIdle: pty.bridgeConfirmedIdle,
       bridgeUpdatedAtMs: pty.bridgeUpdatedAtMs,
     };
@@ -417,6 +426,7 @@ export class AgyDaemon {
       cursorVisible: pty.cursorVisible,
       scrollOffset: pty.scrollOffset,
       runState: pty.runState,
+      blockedKind: pty.blockedKind || undefined,
       mouseTrackingMode: pty.getMouseTrackingMode(),
       bracketedPasteMode: pty.isBracketedPasteMode(),
     };
@@ -500,7 +510,7 @@ export class AgyDaemon {
       for (const m of plan.moves) {
         m.pty.key = m.to;
         this.livePtys.set(m.to, m.pty);
-        this.lastPtyRunState.set(m.to, m.pty.runState);
+        this.lastPtyRunState.set(m.to, `${m.pty.runState}:${m.pty.blockedKind}`);
         rebound.set(m.from, m.to);
 
         // If promoting a temp new-session-*, clean up temp metadata & transfer read timestamp
@@ -934,10 +944,11 @@ export class AgyDaemon {
       const pty = this.livePtys.get(sessionId);
       if (pty) {
         this.pollPtyBridgeIfChanged(pty);
+        const curRunSig = `${pty.runState}:${pty.blockedKind}`;
         const prevState = this.lastPtyRunState.get(sessionId);
-        if (prevState !== pty.runState) {
-          this.lastPtyRunState.set(sessionId, pty.runState);
-          // Sync SQLite quickly after OSC 7501 / bridge state transition so subagent / not_fully_idle stays accurate
+        if (prevState !== curRunSig) {
+          this.lastPtyRunState.set(sessionId, curRunSig);
+          // Sync SQLite quickly after OSC 7501 / bridge state transition so waiting_steps / subagents stay accurate
           if (!this.quickRefreshTimer) {
             this.quickRefreshTimer = setTimeout(() => {
               this.quickRefreshTimer = null;
@@ -945,7 +956,7 @@ export class AgyDaemon {
             }, 300);
           }
         }
-        const sig = `${pty.runState}|${pty.liveTitle}|${pty.unread}|${pty.scrollOffset}|${pty.bridgeConfirmedIdle ? 1 : 0}`;
+        const sig = `${pty.runState}|${pty.blockedKind}|${pty.liveTitle}|${pty.unread}|${pty.scrollOffset}|${pty.bridgeConfirmedIdle ? 1 : 0}`;
         if (this.lastPtySummarySig.get(sessionId) !== sig) {
           this.lastPtySummarySig.set(sessionId, sig);
           this.broadcastState();

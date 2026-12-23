@@ -144,6 +144,60 @@ describe("PtySession + VT100 renderer integration", () => {
     rmSync(stateDir, { recursive: true, force: true });
   });
 
+  test("tracks OSC 7501 blockedKind (question/permission/auth) and preserves it across bridge heartbeats", async () => {
+    const pty = new PtySession({
+      key: "kind-pty",
+      command: [
+        "sh",
+        "-c",
+        'printf "\\033]7501;state=blocked:kind=question:app=antigravity\\007"; sleep 0.25; printf "\\033]7501;state=working:app=antigravity\\007"; sleep 0.25',
+      ],
+      cwd: "/tmp",
+      cols: 60,
+      rows: 10,
+      onUpdate: () => {},
+    });
+
+    try {
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline && pty.runState !== "blocked") {
+        await Bun.sleep(15);
+      }
+      expect(pty.hasOsc7501).toBe(true);
+      expect(pty.runState).toBe("blocked");
+      expect(pty.blockedKind).toBe("question");
+      expect(pty.osc7501UpdatedAtMs).toBeGreaterThan(0);
+      expect(pty.osc7501ClearedBlockedAtMs).toBe(0);
+
+      // A periodic statusLine bridge heartbeat reporting idle MUST NOT clobber active OSC 7501 question state
+      pty.applyBridgeSnapshot({
+        ptyId: pty.ptyId,
+        conversationId: "kind-pty",
+        conversationTitle: "",
+        cwd: "/tmp",
+        agentState: "idle",
+        toolConfirmationPending: false,
+        runningSubagents: 0,
+        waitingSubagents: 0,
+        taskCount: 0,
+        tsMs: Date.now() + 5000,
+      });
+      expect(pty.runState).toBe("blocked");
+      expect(pty.blockedKind).toBe("question");
+
+      // Transition back to working via OSC 7501 clears blockedKind and records osc7501ClearedBlockedAtMs
+      const workDeadline = Date.now() + 3000;
+      while (Date.now() < workDeadline && pty.runState !== "working") {
+        await Bun.sleep(15);
+      }
+      expect(pty.runState).toBe("working");
+      expect(pty.blockedKind).toBe("");
+      expect(pty.osc7501ClearedBlockedAtMs).toBeGreaterThan(0);
+    } finally {
+      pty.dispose();
+    }
+  });
+
   test("computeLayout switches smoothly across split, list-only, pty-only, and narrow terminals", () => {
     const split = computeLayout(140, 40, "split", 52);
     expect(split.mode).toBe("split");

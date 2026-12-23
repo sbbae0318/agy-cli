@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { Terminal } from "@xterm/headless";
-import { computeFooterButtons, computeLayout } from "../src/renderer.ts";
+import { computeFooterButtons, computeLayout, ScreenRenderer } from "../src/renderer.ts";
+import type { PtyRenderView, SessionRecord } from "../src/types.ts";
+import { displayWidth, stripAnsi } from "../src/unicode.ts";
 import { serializeXtermRowHtml } from "../src/xterm-render.ts";
 
 describe("Stage 1: mobile responsive layout & HTML terminal renderer", () => {
@@ -79,5 +81,157 @@ describe("Stage 1: mobile responsive layout & HTML terminal renderer", () => {
     expect(html).not.toContain("<안녕>");
     expect(html).toContain('<span class="t-cur">');
     term.dispose();
+  });
+
+  test("ScreenRenderer renders distinct ? / ! / ◐ / ● glyphs and header stats with exact column widths", () => {
+    const now = Date.now();
+    const mkSess = (
+      id: string,
+      title: string,
+      overrides: Partial<SessionRecord> = {}
+    ): SessionRecord => ({
+      id,
+      rawTitle: title,
+      title,
+      preview: "",
+      cwd: "/tmp/demo",
+      folder: "demo",
+      updatedAtMs: now,
+      lastReplyAtMs: now,
+      lastReadAtMs: now,
+      stepCount: 5,
+      pinned: false,
+      archived: false,
+      starred: false,
+      markedUnread: false,
+      dbStatus: "CASCADE_RUN_STATUS_IDLE",
+      notFullyIdle: false,
+      activeSubagentCount: 0,
+      waitingStepCount: 0,
+      waitingKind: "",
+      waitingSubagentCount: 0,
+      isInteractive: true,
+      ...overrides,
+    });
+
+    const items = [
+      {
+        kind: "session" as const,
+        session: mkSess("s-q", "Ask Design Question", {
+          dbStatus: "CASCADE_RUN_STATUS_RUNNING",
+          notFullyIdle: true,
+          waitingStepCount: 1,
+          waitingKind: "question",
+        }),
+      },
+      {
+        kind: "session" as const,
+        session: mkSess("s-p", "Approve Shell Cmd", {
+          dbStatus: "CASCADE_RUN_STATUS_RUNNING",
+          notFullyIdle: true,
+          waitingStepCount: 1,
+          waitingKind: "permission",
+        }),
+      },
+      {
+        kind: "session" as const,
+        session: mkSess("s-w", "Building Tests", {
+          dbStatus: "CASCADE_RUN_STATUS_RUNNING",
+          notFullyIdle: true,
+        }),
+      },
+    ];
+
+    const livePtys = new Map<string, PtyRenderView>([
+      [
+        "s-q",
+        {
+          key: "s-q",
+          cwd: "/tmp/demo",
+          runState: "blocked",
+          blockedKind: "question",
+          liveTitle: "",
+          unread: false,
+          cursorVisible: true,
+          scrollOffset: 0,
+          exitCode: null,
+          isRunning: () => true,
+          getCursorPosition: () => ({ x: 0, y: 0 }),
+          getMouseTrackingMode: () => "none",
+          isBracketedPasteMode: () => false,
+          renderRow: () => "",
+        },
+      ],
+    ]);
+
+    const captureRender = (cols: number, rows: number, sidebarW: number): string[] => {
+      const renderer = new ScreenRenderer();
+      const layout = computeLayout(cols, rows, "split", sidebarW, "sidebar");
+      let raw = "";
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = ((chunk: string | Uint8Array) => {
+        raw += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+        return true;
+      }) as typeof process.stdout.write;
+      try {
+        renderer.render({
+          layout,
+          focus: "sidebar",
+          groupMode: "flat",
+          items,
+          selectedIndex: 0,
+          scrollTop: 0,
+          activeSessionId: null,
+          activePty: null,
+          livePtys,
+          filterQuery: "",
+          showAll: false,
+          showArchived: false,
+          archivedCount: 0,
+          skipPermissions: false,
+          draggingDivider: false,
+          statusMessage: "",
+          spinnerFrame: 0,
+          newSessionCandidates: [],
+          newSessionIndex: 0,
+          newSessionScrollTop: 0,
+          newSessionQuery: "",
+          newSessionCursor: 0,
+          newSessionStatusHint: "",
+        });
+      } finally {
+        process.stdout.write = origWrite;
+      }
+      // Split positioned rows (`\x1b[<row>;1H`)
+      const rowMatches = Array.from(raw.matchAll(/\x1b\[(\d+);1H([^\x1b]*?(?:(?=\x1b\[\d+;1H|\x1b\[\?2026l)|$))/g));
+      // Easier: split on CSI `<n>;1H`
+      const stripped = raw.replace(/\x1b\[\?2026[hl]|\x1b\[\?25[hl]/g, "");
+      const parts = stripped.split(/\x1b\[\d+;1H/).filter((p) => p.length > 0);
+      expect(rowMatches.length).toBeGreaterThanOrEqual(0);
+      return parts.map((p) => stripAnsi(p));
+    };
+
+    // Desktop split (120 cols, 52-col sidebar)
+    const wideRows = captureRender(120, 18, 52);
+    expect(wideRows.length).toBe(18);
+    expect(wideRows[0]).toContain("!1 ?1 ◐1 ●1");
+    expect(wideRows[2]).toContain("Ask Design Question");
+    expect(wideRows[2]).toContain(" ? ");
+    expect(wideRows[3]).toContain("Approve Shell Cmd");
+    expect(wideRows[3]).toContain(" ! ");
+    expect(wideRows[4]).toContain("Building Tests");
+    expect(wideRows[4]).toContain(" ◐ ");
+    expect(wideRows.join("\n")).toContain("Waiting for answer (question)");
+    for (const r of wideRows) {
+      expect(displayWidth(r)).toBe(120);
+    }
+
+    // Narrow mobile portrait (32 cols)
+    const narrowRows = captureRender(32, 14, 52);
+    expect(narrowRows.length).toBe(14);
+    expect(narrowRows[0]).toContain("!1 ?1 ●1");
+    for (const r of narrowRows) {
+      expect(displayWidth(r)).toBe(32);
+    }
   });
 });

@@ -16,11 +16,12 @@ import { AgyDaemon } from "../src/daemon.ts";
 import {
   bridgeSnapshotToRunState,
   detectPresenceLockConvId,
+  isBridgeConfirmedIdle,
   planPtyRebindings,
   type PtyBridgeSnapshot,
   type TrackablePty,
 } from "../src/pty-tracker.ts";
-import { effectiveSessionState } from "../src/renderer.ts";
+import { effectiveSessionState, renderStatusGlyph } from "../src/renderer.ts";
 import type { AppOptions, PtyRenderView, PtyRunState, SessionRecord } from "../src/types.ts";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -279,6 +280,101 @@ describe("pty-tracker: presence lock, bridge snapshots, and 2-phase rebinding", 
     expect(
       effectiveSessionState(mkSession({ activeSubagentCount: 1 }), mkPty()).state
     ).toBe("working");
+
+    // Live PTY without OSC 7501 in working state + DB waiting_steps(question) => blocked:question (`?`)!
+    const effQuestion = effectiveSessionState(
+      mkSession({ updatedAtMs: now, waitingStepCount: 1, waitingKind: "question" }),
+      mkPty({ runState: "working", hasOsc7501: false, bridgeConfirmedIdle: false })
+    );
+    expect(effQuestion.state).toBe("blocked");
+    expect(effQuestion.blockedKind).toBe("question");
+    expect(renderStatusGlyph(effQuestion.state, effQuestion.unread, 0, effQuestion.blockedKind).text).toBe("?");
+
+    // Live PTY with generic bridge blocked + DB question waitingKind => enriches to question (`?`)!
+    const effEnriched = effectiveSessionState(
+      mkSession({ updatedAtMs: now, waitingStepCount: 1, waitingKind: "question" }),
+      mkPty({ runState: "blocked", blockedKind: "other", hasOsc7501: false, bridgeConfirmedIdle: false })
+    );
+    expect(effEnriched.state).toBe("blocked");
+    expect(effEnriched.blockedKind).toBe("question");
+
+    // Live PTY with OSC 7501 freshly transitioned OUT of blocked -> working AFTER user answered => stays working (no stale DB flicker)!
+    const effAnswered = effectiveSessionState(
+      mkSession({ updatedAtMs: now - 5000, waitingStepCount: 1, waitingKind: "question" }),
+      mkPty({
+        runState: "working",
+        hasOsc7501: true,
+        osc7501UpdatedAtMs: now,
+        osc7501ClearedBlockedAtMs: now,
+        bridgeConfirmedIdle: false,
+      })
+    );
+    expect(effAnswered.state).toBe("working");
+    expect(effAnswered.blockedKind).toBe("");
+
+    // Resuming a 5-minute-old waiting session: fresh PTY emits OSC 7501 idle on startup
+    // (osc7501ClearedBlockedAtMs === 0) => DB waiting_steps(question) MUST still show `?`!
+    const effResumedOldQuestion = effectiveSessionState(
+      mkSession({ updatedAtMs: now - 300_000, waitingStepCount: 1, waitingKind: "question" }),
+      mkPty({
+        runState: "idle",
+        hasOsc7501: true,
+        osc7501UpdatedAtMs: now,
+        osc7501ClearedBlockedAtMs: 0,
+        bridgeConfirmedIdle: false,
+      })
+    );
+    expect(effResumedOldQuestion.state).toBe("blocked");
+    expect(effResumedOldQuestion.blockedKind).toBe("question");
+
+    // A newer question arriving AFTER an earlier blocked->working clear must show `?` again!
+    const effSecondQuestion = effectiveSessionState(
+      mkSession({ updatedAtMs: now + 2000, waitingStepCount: 1, waitingKind: "question" }),
+      mkPty({
+        runState: "working",
+        hasOsc7501: true,
+        osc7501UpdatedAtMs: now,
+        osc7501ClearedBlockedAtMs: now,
+        bridgeConfirmedIdle: false,
+      })
+    );
+    expect(effSecondQuestion.state).toBe("blocked");
+    expect(effSecondQuestion.blockedKind).toBe("question");
+
+    // Waiting subagent in DB still surfaces question even when main PTY OSC 7501 is working!
+    const effSubWaiting = effectiveSessionState(
+      mkSession({
+        updatedAtMs: now - 5000,
+        waitingStepCount: 1,
+        waitingSubagentCount: 1,
+        waitingKind: "question",
+      }),
+      mkPty({
+        runState: "working",
+        hasOsc7501: true,
+        osc7501UpdatedAtMs: now,
+        osc7501ClearedBlockedAtMs: now,
+        bridgeConfirmedIdle: false,
+      })
+    );
+    expect(effSubWaiting.state).toBe("blocked");
+    expect(effSubWaiting.blockedKind).toBe("question");
+
+    // Bridge snapshot with waitingSubagents > 0 maps to blocked and is NOT confirmed idle
+    const waitSubSnap: PtyBridgeSnapshot = {
+      ptyId: "p1",
+      conversationId: "sess-1",
+      conversationTitle: "",
+      cwd: "/tmp",
+      agentState: "idle",
+      toolConfirmationPending: false,
+      runningSubagents: 0,
+      waitingSubagents: 1,
+      taskCount: 0,
+      tsMs: now,
+    };
+    expect(bridgeSnapshotToRunState(waitSubSnap)).toBe("blocked");
+    expect(isBridgeConfirmedIdle(waitSubSnap)).toBe(false);
   });
 });
 
@@ -495,6 +591,156 @@ done
 
       ws.close();
       client.detach();
+    } finally {
+      db.close();
+      daemon.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("propagates OSC 7501 blocked:kind=question end-to-end across daemon status, TUI protocol, and WebSocket", async () => {
+    const root = mkdtempSync(join(tmpdir(), "agy-cc-question-e2e-"));
+    const sockPath = join(root, "daemon.sock");
+    const statePath = join(root, "state.json");
+    const dataDir = join(root, "agy-data");
+    const workDir = join(root, "proj");
+    const fakeAgy = join(root, "fake-agy");
+    mkdirSync(join(dataDir, "annotations"), { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+
+    const dbPath = join(dataDir, "conversation_summaries.db");
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        preview TEXT,
+        step_count INTEGER,
+        last_modified_time TEXT,
+        workspace_uris TEXT,
+        status TEXT,
+        parent_conversation_id TEXT,
+        nesting_depth INTEGER,
+        not_fully_idle INTEGER,
+        killed INTEGER DEFAULT 0
+      );
+    `);
+    db.prepare(
+      `INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      "conv-ask-1",
+      "proj | Design Review",
+      "ask",
+      8,
+      "2026-12-23 04:00:00.000+00:00",
+      JSON.stringify([`file://${workDir}`]),
+      "CASCADE_RUN_STATUS_RUNNING",
+      "",
+      0,
+      1,
+      0
+    );
+
+    writeFileSync(
+      fakeAgy,
+      `#!/bin/sh
+printf "\\033]7501;state=blocked:kind=question:app=antigravity\\007"
+echo "WAITING_FOR_USER_ANSWER"
+while IFS= read -r line; do
+  if [ "$line" = "ANSWER" ]; then
+    printf "\\033]7501;state=working:app=antigravity\\007"
+    echo "RESUMED_WORKING"
+  fi
+done
+`
+    );
+    chmodSync(fakeAgy, 0o755);
+
+    const opts: AppOptions = {
+      agyDataDir: dataDir,
+      cwdMapPath: join(root, "no-cwd-map.json"),
+      statePath,
+      socketPath: sockPath,
+      agyBin: fakeAgy,
+      agyArgs: [],
+      groupMode: "flat",
+      sidebarWidth: 52,
+      showAll: false,
+      pollIntervalMs: 60000,
+    };
+
+    const daemon = new AgyDaemon(opts);
+    try {
+      await daemon.start();
+      const webInfo = await daemon.enableWeb({
+        host: "127.0.0.1",
+        port: 0,
+        noAuth: true,
+      });
+
+      const wsMessages: Array<Record<string, unknown>> = [];
+      const ws = new WebSocket(`ws://127.0.0.1:${webInfo.port}/ws`);
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve();
+        ws.onerror = (e) => reject(e);
+      });
+      ws.onmessage = (ev) => {
+        wsMessages.push(JSON.parse(String(ev.data)) as Record<string, unknown>);
+      };
+
+      ws.send(JSON.stringify({ type: "open", sessionId: "conv-ask-1", cols: 70, rows: 16 }));
+      for (let i = 0; i < 40; i++) {
+        await sleep(30);
+        const st = daemon.getStatus();
+        if (st.liveSessions[0]?.runState === "blocked" && st.liveSessions[0]?.blockedKind === "question") {
+          break;
+        }
+      }
+
+      const statusQ = daemon.getStatus();
+      expect(statusQ.liveSessions[0]?.runState).toBe("blocked");
+      expect(statusQ.liveSessions[0]?.blockedKind).toBe("question");
+
+      // WebSocket state & frame carry blockedKind: "question"
+      for (let i = 0; i < 30; i++) {
+        await sleep(30);
+        const hasQ = wsMessages.some(
+          (m) =>
+            (m.type === "frame" || m.type === "frame-diff") &&
+            m.runState === "blocked" &&
+            m.blockedKind === "question"
+        );
+        if (hasQ) break;
+      }
+      expect(
+        wsMessages.some(
+          (m) =>
+            (m.type === "frame" || m.type === "frame-diff") &&
+            m.runState === "blocked" &&
+            m.blockedKind === "question"
+        )
+      ).toBe(true);
+
+      // Web UI HTML includes distinct question glyph styling & tooltip label, and valid inline JS
+      const html = await (await fetch(`http://127.0.0.1:${webInfo.port}/`)).text();
+      expect(html).toContain(".g-question");
+      expect(html).toContain("Waiting for answer");
+      const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+      expect(scriptMatch).not.toBeNull();
+      expect(() => new Function(scriptMatch![1]!)).not.toThrow();
+
+      // Answering transitions back to working and clears blockedKind
+      ws.send(JSON.stringify({ type: "input", sessionId: "conv-ask-1", data: "ANSWER\r" }));
+      for (let i = 0; i < 40; i++) {
+        await sleep(30);
+        const st = daemon.getStatus();
+        if (st.liveSessions[0]?.runState === "working") break;
+      }
+      const statusW = daemon.getStatus();
+      expect(statusW.liveSessions[0]?.runState).toBe("working");
+      expect(statusW.liveSessions[0]?.blockedKind).toBeUndefined();
+
+      ws.close();
     } finally {
       db.close();
       daemon.stop();
