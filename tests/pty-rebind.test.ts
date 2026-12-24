@@ -747,4 +747,125 @@ done
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test("prunes orphaned live PTYs whose conversation was deleted from disk after consecutive misses", async () => {
+    const root = mkdtempSync(join(tmpdir(), "agy-cc-orphan-prune-"));
+    const sockPath = join(root, "daemon.sock");
+    const statePath = join(root, "state.json");
+    const dataDir = join(root, "agy-data");
+    const convDir = join(dataDir, "conversations");
+    const workDir = join(root, "proj");
+    const fakeAgy = join(root, "fake-agy");
+    mkdirSync(join(dataDir, "annotations"), { recursive: true });
+    mkdirSync(convDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+
+    const dbPath = join(dataDir, "conversation_summaries.db");
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        preview TEXT,
+        step_count INTEGER,
+        last_modified_time TEXT,
+        workspace_uris TEXT,
+        status TEXT,
+        parent_conversation_id TEXT,
+        nesting_depth INTEGER,
+        not_fully_idle INTEGER,
+        killed INTEGER DEFAULT 0
+      );
+    `);
+    const ins = db.prepare(
+      `INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    ins.run(
+      "conv-keep",
+      "proj | Keep Session",
+      "keep",
+      5,
+      "2026-12-24 04:00:00.000+00:00",
+      JSON.stringify([`file://${workDir}`]),
+      "CASCADE_RUN_STATUS_IDLE",
+      "",
+      0,
+      0,
+      0
+    );
+    ins.run(
+      "conv-del",
+      "proj | Temp Session",
+      "temp",
+      2,
+      "2026-12-24 04:01:00.000+00:00",
+      JSON.stringify([`file://${workDir}`]),
+      "CASCADE_RUN_STATUS_IDLE",
+      "",
+      0,
+      0,
+      0
+    );
+    const convDelFile = join(convDir, "conv-del.db");
+    writeFileSync(convDelFile, "placeholder");
+
+    writeFileSync(
+      fakeAgy,
+      `#!/bin/sh
+printf "\\033]7501;state=blocked:kind=permission:app=antigravity\\007"
+while IFS= read -r line; do
+  echo "ECHO:$line"
+done
+`
+    );
+    chmodSync(fakeAgy, 0o755);
+
+    const daemon = new AgyDaemon({
+      agyDataDir: dataDir,
+      cwdMapPath: join(root, "no-cwd-map.json"),
+      statePath,
+      socketPath: sockPath,
+      agyBin: fakeAgy,
+      agyArgs: [],
+      groupMode: "flat",
+      sidebarWidth: 52,
+      showAll: false,
+      pollIntervalMs: 60000,
+    });
+
+    try {
+      await daemon.start();
+      const keepPty = daemon.openSession("conv-keep", 60, 14);
+      const delPty = daemon.openSession("conv-del", 60, 14);
+      expect(keepPty).not.toBeNull();
+      expect(delPty).not.toBeNull();
+
+      // Remove conv-del from SQLite while conv-del.db still exists on disk -> must NOT prune yet!
+      db.prepare(`DELETE FROM conversation_summaries WHERE conversation_id = ?`).run("conv-del");
+      daemon.refreshCatalog(false);
+      expect(daemon.pruneOrphanedPtys(0)).toEqual([]);
+      expect(daemon.pruneOrphanedPtys(0)).toEqual([]);
+      expect(daemon.getPty("conv-del")).toBeDefined();
+
+      // Remove conv-del.db from disk too -> requires 2 consecutive misses before pruning
+      rmSync(convDelFile, { force: true });
+      expect(daemon.pruneOrphanedPtys(0)).toEqual([]); // 1st miss
+      expect(daemon.getPty("conv-del")).toBeDefined();
+
+      expect(daemon.pruneOrphanedPtys(0)).toEqual(["conv-del"]); // 2nd miss -> pruned!
+      expect(daemon.getPty("conv-del")).toBeUndefined();
+      expect(daemon.getPty("conv-keep")).toBeDefined();
+
+      // If catalog becomes empty (simulated transient DB failure), surviving PTYs must NOT be pruned
+      db.prepare(`DELETE FROM conversation_summaries`).run();
+      daemon.refreshCatalog(false);
+      expect(daemon.pruneOrphanedPtys(0)).toEqual([]);
+      expect(daemon.pruneOrphanedPtys(0)).toEqual([]);
+      expect(daemon.getPty("conv-keep")).toBeDefined();
+    } finally {
+      db.close();
+      daemon.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

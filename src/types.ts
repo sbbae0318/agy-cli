@@ -69,6 +69,7 @@ export interface SidebarItem {
   groupName?: string;
   groupCount?: number;
   collapsed?: boolean;
+  groupSessions?: SessionRecord[];
   /** For session */
   session?: SessionRecord;
 }

@@ -694,21 +694,28 @@ export const WEB_UI_HTML = `<!doctype html>
   }
 
   function renderSidebar() {
-    const liveCount = Array.from(state.ptys.values()).filter((p) => p.runState !== "exited").length;
     const hiddenCount = state.catalog.filter((s) => s.archived).length;
+    const sessions = allMergedSessions();
+    let liveCount = 0;
+    let workingCount = 0;
     let questionCount = 0;
     let approvalCount = 0;
-    for (const s of [...state.tempSessions, ...state.catalog.filter((x) => !x.archived)]) {
-      const g = glyphFor(s, state.ptys.get(s.id));
+    for (const s of sessions) {
+      const pty = state.ptys.get(s.id);
+      if (pty && pty.runState !== "exited") liveCount++;
+      const g = glyphFor(s, pty);
       if (g.state === "blocked") {
         if (g.blockedKind === "question") questionCount++;
         else approvalCount++;
+      } else if (g.state === "working" || g.state === "starting") {
+        workingCount++;
       }
     }
     const pillEl = $("live-pill");
     const pillParts = [];
     if (approvalCount > 0) pillParts.push("!" + approvalCount);
     if (questionCount > 0) pillParts.push("?" + questionCount);
+    if (workingCount > 0) pillParts.push("◐" + workingCount);
     pillParts.push("●" + liveCount);
     pillEl.textContent = pillParts.join(" ");
     pillEl.className = "badge" + (approvalCount > 0 ? " badge-blocked" : questionCount > 0 ? " badge-question" : "");
@@ -718,7 +725,6 @@ export const WEB_UI_HTML = `<!doctype html>
     $("tab-hidden").classList.toggle("btn-warn", state.showHidden);
     $("tab-hidden").classList.toggle("btn-active", state.showHidden);
 
-    const sessions = allMergedSessions();
     elList.innerHTML = "";
     if (sessions.length === 0) {
       const empty = document.createElement("div");
@@ -841,7 +847,28 @@ export const WEB_UI_HTML = `<!doctype html>
         const hdr = document.createElement("div");
         hdr.className = "group-hdr";
         const lbl = document.createElement("span");
-        lbl.textContent = (collapsed ? "▸ " : "▾ ") + gName + " (" + list.length + ")";
+        let grpBadge = "";
+        if (collapsed) {
+          let gA = 0, gQ = 0, gW = 0, gL = 0;
+          for (const gs of list) {
+            const gp = state.ptys.get(gs.id);
+            if (gp && gp.runState !== "exited") gL++;
+            const gg = glyphFor(gs, gp);
+            if (gg.state === "blocked") {
+              if (gg.blockedKind === "question") gQ++;
+              else gA++;
+            } else if (gg.state === "working" || gg.state === "starting") {
+              gW++;
+            }
+          }
+          const bp = [];
+          if (gA > 0) bp.push("!" + gA);
+          if (gQ > 0) bp.push("?" + gQ);
+          if (gW > 0) bp.push("◐" + gW);
+          if (gL > 0) bp.push("●" + gL);
+          if (bp.length > 0) grpBadge = "  " + bp.join(" ");
+        }
+        lbl.textContent = (collapsed ? "▸ " : "▾ ") + gName + " (" + list.length + ")" + grpBadge;
         hdr.appendChild(lbl);
 
         const gBtns = document.createElement("span");

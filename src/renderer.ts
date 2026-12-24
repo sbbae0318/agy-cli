@@ -318,31 +318,38 @@ function buildSidebarLines(state: RenderState): string[] {
   const totalRows = layout.ptyRows;
   const lines: string[] = [];
 
-  // Count live PTYs + working / question-waiting / approval-blocked sessions
+  // Collect the exact set of sessions represented in this sidebar view
+  // (visible session rows + sessions inside collapsed project groups).
+  // Never count orphaned/deleted, hidden-from-view, or filtered-out PTYs so the
+  // top summary badges ALWAYS match the list below 1-to-1.
+  const viewSessions: SessionRecord[] = [];
+  const countedIds = new Set<string>();
+  const pushViewSession = (s: SessionRecord) => {
+    if (countedIds.has(s.id)) return;
+    countedIds.add(s.id);
+    viewSessions.push(s);
+  };
+  for (const item of items) {
+    if (item.kind === "session" && item.session) {
+      pushViewSession(item.session);
+    } else if (item.kind === "group-header" && item.collapsed && item.groupSessions) {
+      for (const s of item.groupSessions) {
+        pushViewSession(s);
+      }
+    }
+  }
+
   let liveCount = 0;
   let workingCount = 0;
   let questionCount = 0;
   let approvalBlockedCount = 0;
-  const countedIds = new Set<string>();
-  for (const pty of state.livePtys.values()) {
-    if (pty.isRunning()) liveCount++;
-  }
-  for (const item of items) {
-    if (item.kind !== "session" || !item.session) continue;
-    const s = item.session;
-    countedIds.add(s.id);
-    const eff = effectiveSessionState(s, state.livePtys.get(s.id), false);
+  for (const s of viewSessions) {
+    const pty = state.livePtys.get(s.id);
+    if (pty?.isRunning()) liveCount++;
+    const eff = effectiveSessionState(s, pty, false);
     if (eff.state === "working" || eff.state === "starting") workingCount++;
     if (eff.state === "blocked") {
       if (eff.blockedKind === "question") questionCount++;
-      else approvalBlockedCount++;
-    }
-  }
-  for (const [id, pty] of state.livePtys.entries()) {
-    if (countedIds.has(id)) continue;
-    if (pty.runState === "working" || pty.runState === "starting") workingCount++;
-    if (pty.runState === "blocked") {
-      if (pty.blockedKind === "question") questionCount++;
       else approvalBlockedCount++;
     }
   }
@@ -411,7 +418,7 @@ function buildSidebarLines(state: RenderState): string[] {
       metaHdr;
     lines.push(`${state.showArchived ? FG_YELLOW : FG_DIM}${padRightDisplay(hdr, w)}${RST}`);
   } else {
-    const sessCount = items.filter((i) => i.kind === "session").length;
+    const sessCount = viewSessions.length;
     const leftHdr = state.showArchived ? `  HIDDEN (${sessCount})` : `  PROJECTS (${sessCount})`;
     const rightHdr = compactMeta
       ? `   ${padLeftDisplay("REP", 3)}`
@@ -447,6 +454,39 @@ function buildSidebarLines(state: RenderState): string[] {
     if (item.kind === "group-header") {
       const arrow = item.collapsed ? "▸" : "▾";
       const label = ` ${arrow} ${item.groupName ?? "~"} (${item.groupCount ?? 0})`;
+      if (item.collapsed && item.groupSessions && item.groupSessions.length > 0) {
+        let gApproval = 0;
+        let gQuestion = 0;
+        let gWorking = 0;
+        let gLive = 0;
+        for (const gs of item.groupSessions) {
+          const gp = state.livePtys.get(gs.id);
+          if (gp?.isRunning()) gLive++;
+          const ge = effectiveSessionState(gs, gp, false);
+          if (ge.state === "blocked") {
+            if (ge.blockedKind === "question") gQuestion++;
+            else gApproval++;
+          } else if (ge.state === "working" || ge.state === "starting") {
+            gWorking++;
+          }
+        }
+        const gTokens: Array<{ plain: string; ansi: string }> = [];
+        if (gApproval > 0) gTokens.push({ plain: `!${gApproval}`, ansi: `${FG_RED}!${gApproval}` });
+        if (gQuestion > 0) gTokens.push({ plain: `?${gQuestion}`, ansi: `${FG_MAGENTA}?${gQuestion}` });
+        if (gWorking > 0) gTokens.push({ plain: `◐${gWorking}`, ansi: `${FG_YELLOW}◐${gWorking}` });
+        if (gLive > 0 && (gTokens.length === 0 || w >= 38)) {
+          gTokens.push({ plain: `●${gLive}`, ansi: `${FG_GREEN}●${gLive}` });
+        }
+        if (gTokens.length > 0) {
+          const badgePlain = ` ${gTokens.map((t) => t.plain).join(" ")} `;
+          const badgeAnsi = ` ${gTokens.map((t) => t.ansi).join(" ")} `;
+          const badgeW = displayWidth(badgePlain);
+          const leftW = Math.max(4, w - badgeW);
+          const leftStr = padRightDisplay(label, leftW);
+          lines.push(`${selBg}${BOLD}${FG_PURPLE}${leftStr}${badgeAnsi}${RST}`);
+          continue;
+        }
+      }
       const padded = padRightDisplay(label, w);
       lines.push(`${selBg}${BOLD}${FG_PURPLE}${padded}${RST}`);
       continue;

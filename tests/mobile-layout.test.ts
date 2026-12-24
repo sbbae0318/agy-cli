@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Terminal } from "@xterm/headless";
 import { computeFooterButtons, computeLayout, ScreenRenderer } from "../src/renderer.ts";
+import { buildSidebarItems } from "../src/store.ts";
 import type { PtyRenderView, SessionRecord } from "../src/types.ts";
 import { displayWidth, stripAnsi } from "../src/unicode.ts";
 import { serializeXtermRowHtml } from "../src/xterm-render.ts";
@@ -232,6 +233,94 @@ describe("Stage 1: mobile responsive layout & HTML terminal renderer", () => {
     expect(narrowRows[0]).toContain("!1 ?1 ●1");
     for (const r of narrowRows) {
       expect(displayWidth(r)).toBe(32);
+    }
+
+    // Ghost/orphaned live PTY NOT in `items` MUST NOT inflate header `!` or `●` counts!
+    const liveWithGhost = new Map<string, PtyRenderView>(livePtys);
+    liveWithGhost.set("ghost-deleted-id", {
+      key: "ghost-deleted-id",
+      cwd: "/tmp/deleted",
+      runState: "blocked",
+      blockedKind: "permission",
+      liveTitle: "",
+      unread: false,
+      cursorVisible: true,
+      scrollOffset: 0,
+      exitCode: null,
+      isRunning: () => true,
+      getCursorPosition: () => ({ x: 0, y: 0 }),
+      getMouseTrackingMode: () => "none",
+      isBracketedPasteMode: () => false,
+      renderRow: () => "",
+    });
+    const ghostCapture = (
+      mode: "flat" | "grouped",
+      renderItems: typeof items | ReturnType<typeof buildSidebarItems>,
+      cols = 120
+    ): string[] => {
+      const renderer = new ScreenRenderer();
+      const layout = computeLayout(cols, 14, "split", 52, "sidebar");
+      let raw = "";
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = ((chunk: string | Uint8Array) => {
+        raw += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+        return true;
+      }) as typeof process.stdout.write;
+      try {
+        renderer.render({
+          layout,
+          focus: "sidebar",
+          groupMode: mode,
+          items: renderItems,
+          selectedIndex: 0,
+          scrollTop: 0,
+          activeSessionId: null,
+          activePty: null,
+          livePtys: liveWithGhost,
+          filterQuery: "",
+          showAll: false,
+          showArchived: false,
+          archivedCount: 0,
+          skipPermissions: false,
+          draggingDivider: false,
+          statusMessage: "",
+          spinnerFrame: 0,
+          newSessionCandidates: [],
+          newSessionIndex: 0,
+          newSessionScrollTop: 0,
+          newSessionQuery: "",
+          newSessionCursor: 0,
+          newSessionStatusHint: "",
+        });
+      } finally {
+        process.stdout.write = origWrite;
+      }
+      const stripped = raw.replace(/\x1b\[\?2026[hl]|\x1b\[\?25[hl]/g, "");
+      return stripped
+        .split(/\x1b\[\d+;1H/)
+        .filter((p) => p.length > 0)
+        .map((p) => stripAnsi(p));
+    };
+
+    // Even with a blocked ghost PTY in livePtys, header still matches visible items (!1 ?1 ◐1 ●1, NOT !2 ●2)
+    const ghostFlatRows = ghostCapture("flat", items);
+    expect(ghostFlatRows[0]).toContain("!1 ?1 ◐1 ●1");
+    expect(ghostFlatRows[0]).not.toContain("!2");
+    expect(ghostFlatRows[0]).not.toContain("●2");
+
+    // Collapsed project group shows matching `!1 ?1 ◐1 ●1` badges on the group header row with exact width!
+    const groupedCollapsed = buildSidebarItems(
+      items.map((i) => i.session),
+      "grouped",
+      new Set(["demo"])
+    );
+    const groupedRows = ghostCapture("grouped", groupedCollapsed);
+    expect(groupedRows[0]).toContain("!1 ?1 ◐1 ●1");
+    expect(groupedRows[1]).toContain("PROJECTS (3)");
+    expect(groupedRows[2]).toContain("▸ demo (3)");
+    expect(groupedRows[2]).toContain("!1 ?1 ◐1 ●1");
+    for (const r of groupedRows) {
+      expect(displayWidth(r)).toBe(120);
     }
   });
 });

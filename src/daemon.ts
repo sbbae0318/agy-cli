@@ -1,7 +1,7 @@
 import type { Socket, SocketListener } from "bun";
 import { chmodSync, existsSync, mkdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { probeDaemonStatus } from "./daemon-client.ts";
 import {
   encodeNdjson,
@@ -58,6 +58,8 @@ interface ClientConn {
 }
 
 const IDLE_EXIT_GRACE_MS = 5000;
+const ORPHAN_PTY_MIN_AGE_MS = 10_000;
+const ORPHAN_PTY_MISS_THRESHOLD = 2;
 
 export class AgyDaemon {
   readonly opts: AppOptions;
@@ -87,6 +89,7 @@ export class AgyDaemon {
   private ptyFrameTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private lastPtySummarySig = new Map<string, string>();
   private lastPtyRunState = new Map<string, string>();
+  private orphanMissCounts = new Map<string, number>();
   private quickRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
   private running = false;
@@ -448,9 +451,84 @@ export class AgyDaemon {
     });
     this.reconcileLivePtyKeys(false);
     this.reconcileTempSessions();
+    this.pruneOrphanedPtys();
     if (broadcast) {
       this.broadcastState();
     }
+  }
+
+  /**
+   * Dispose live PTYs whose conversation has been deleted from disk (absent from
+   * `catalog`, `tempSessions`, and `conversations/<id>.db|.pb`) across consecutive
+   * non-empty catalog refreshes so ghost PTYs never leak or skew header counts.
+   */
+  pruneOrphanedPtys(minAgeMs = ORPHAN_PTY_MIN_AGE_MS): string[] {
+    const pruned: string[] = [];
+    // Never prune if catalog load returned empty (guards against transient SQLite lock/error)
+    if (this.catalog.length === 0 || this.livePtys.size === 0) {
+      return pruned;
+    }
+
+    const knownIds = new Set<string>();
+    for (const s of this.catalog) knownIds.add(s.id);
+    for (const s of this.tempSessions) knownIds.add(s.id);
+
+    for (const trackedKey of Array.from(this.orphanMissCounts.keys())) {
+      if (!this.livePtys.has(trackedKey) || knownIds.has(trackedKey)) {
+        this.orphanMissCounts.delete(trackedKey);
+      }
+    }
+
+    const now = Date.now();
+    const convDir = join(this.opts.agyDataDir, "conversations");
+
+    for (const [key, pty] of Array.from(this.livePtys.entries())) {
+      if (knownIds.has(key)) {
+        this.orphanMissCounts.delete(key);
+        continue;
+      }
+      if (
+        existsSync(join(convDir, `${key}.db`)) ||
+        existsSync(join(convDir, `${key}.pb`))
+      ) {
+        this.orphanMissCounts.delete(key);
+        continue;
+      }
+      if (now - pty.startedAtMs < minAgeMs) {
+        continue;
+      }
+
+      const misses = (this.orphanMissCounts.get(key) ?? 0) + 1;
+      if (misses < ORPHAN_PTY_MISS_THRESHOLD) {
+        this.orphanMissCounts.set(key, misses);
+        continue;
+      }
+
+      this.orphanMissCounts.delete(key);
+      const timer = this.ptyFrameTimers.get(key);
+      if (timer) {
+        clearTimeout(timer);
+        this.ptyFrameTimers.delete(key);
+      }
+      this.lastPtySummarySig.delete(key);
+      this.lastPtyRunState.delete(key);
+      pty.dispose();
+      this.livePtys.delete(key);
+      if (this.lastActiveSessionId === key) {
+        this.lastActiveSessionId = null;
+      }
+      for (const conn of this.clients) {
+        if (conn.subscribedSessionId === key) {
+          conn.subscribedSessionId = null;
+        }
+      }
+      pruned.push(key);
+    }
+
+    if (pruned.length > 0) {
+      this.maybeScheduleIdleExit();
+    }
+    return pruned;
   }
 
   private notifySessionRebound(oldId: string, newId: string): void {
@@ -504,6 +582,8 @@ export class AgyDaemon {
         }
         this.lastPtySummarySig.delete(m.from);
         this.lastPtyRunState.delete(m.from);
+        this.orphanMissCounts.delete(m.from);
+        this.orphanMissCounts.delete(m.to);
       }
 
       // Phase 2: attach all destination keys and transfer client subscriptions
@@ -747,6 +827,9 @@ export class AgyDaemon {
     if (!pty) return false;
     pty.dispose();
     this.livePtys.delete(sessionId);
+    this.orphanMissCounts.delete(sessionId);
+    this.lastPtySummarySig.delete(sessionId);
+    this.lastPtyRunState.delete(sessionId);
     if (this.lastActiveSessionId === sessionId) {
       this.lastActiveSessionId = null;
     }

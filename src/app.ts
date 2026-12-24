@@ -1,5 +1,6 @@
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
+import { join } from "node:path";
 import { DaemonClient, ensureDaemonRunning } from "./daemon-client.ts";
 import {
   RemotePtyProxy,
@@ -69,6 +70,7 @@ export class CommandCenterApp {
   // Local standalone state (used only when --no-daemon)
   private localPtys = new Map<string, PtySession>();
   private localPtyStateDir: string;
+  private localOrphanMissCounts = new Map<string, number>();
 
   private catalog: SessionRecord[] = [];
   private tempSessions: SessionRecord[] = [];
@@ -262,23 +264,12 @@ export class CommandCenterApp {
       if (!this.running) return;
       let hasWorking = false;
       const livePtys = this.getLivePtys();
-      const checkedIds = new Set<string>();
       for (const s of [...this.tempSessions, ...this.catalog]) {
         if (s.archived) continue;
-        checkedIds.add(s.id);
         const eff = effectiveSessionState(s, livePtys.get(s.id), false).state;
         if (eff === "working" || eff === "starting") {
           hasWorking = true;
           break;
-        }
-      }
-      if (!hasWorking) {
-        for (const [id, pty] of livePtys.entries()) {
-          if (checkedIds.has(id)) continue;
-          if (pty.runState === "working" || pty.runState === "starting") {
-            hasWorking = true;
-            break;
-          }
         }
       }
       if (hasWorking) {
@@ -2007,6 +1998,7 @@ export class CommandCenterApp {
     });
     const rebound = this.reconcileLocalPtyKeys();
     const promoted = this.reconcileTempSessions();
+    this.pruneOrphanedLocalPtys();
     if (keepId && rebound.has(keepId)) {
       keepId = rebound.get(keepId);
     } else if (keepId && promoted.has(keepId)) {
@@ -2104,6 +2096,47 @@ export class CommandCenterApp {
       this.tempSessions = this.tempSessions.filter((t) => !promoted.has(t.id));
     }
     return promoted;
+  }
+
+  private pruneOrphanedLocalPtys(): void {
+    if (this.catalog.length === 0 || this.localPtys.size === 0) return;
+    const knownIds = new Set<string>();
+    for (const s of this.catalog) knownIds.add(s.id);
+    for (const s of this.tempSessions) knownIds.add(s.id);
+
+    for (const trackedKey of Array.from(this.localOrphanMissCounts.keys())) {
+      if (!this.localPtys.has(trackedKey) || knownIds.has(trackedKey)) {
+        this.localOrphanMissCounts.delete(trackedKey);
+      }
+    }
+
+    const now = Date.now();
+    const convDir = join(this.opts.agyDataDir, "conversations");
+    for (const [key, pty] of Array.from(this.localPtys.entries())) {
+      if (knownIds.has(key)) continue;
+      if (
+        existsSync(join(convDir, `${key}.db`)) ||
+        existsSync(join(convDir, `${key}.pb`))
+      ) {
+        this.localOrphanMissCounts.delete(key);
+        continue;
+      }
+      if (now - pty.startedAtMs < 10_000) continue;
+      const misses = (this.localOrphanMissCounts.get(key) ?? 0) + 1;
+      if (misses < 2) {
+        this.localOrphanMissCounts.set(key, misses);
+        continue;
+      }
+      this.localOrphanMissCounts.delete(key);
+      pty.dispose();
+      this.localPtys.delete(key);
+      if (this.activeSessionId === key) {
+        this.activeSessionId = null;
+        if (this.focus === "pty") {
+          this.focus = "sidebar";
+        }
+      }
+    }
   }
 
   private rebuildItems(keepSessionId?: string, keepGroupHeader?: string): void {

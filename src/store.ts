@@ -1179,6 +1179,7 @@ export function buildSidebarItems(
       groupName,
       groupCount: list.length,
       collapsed,
+      groupSessions: list,
     });
     if (!collapsed) {
       for (const session of list) {
