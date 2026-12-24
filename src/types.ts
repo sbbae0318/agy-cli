@@ -57,7 +57,7 @@ export interface SessionRecord {
   isNewTemp?: boolean;
 }
 
-export type FocusTarget = "sidebar" | "pty" | "filter" | "new-session";
+export type FocusTarget = "sidebar" | "pty" | "filter" | "new-session" | "help";
 
 export type LayoutMode = "split" | "list-only" | "pty-only";
 

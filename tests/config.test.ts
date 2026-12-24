@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  HELP_TEXT,
   loadUserConfig,
   parseCliArgs,
   SKIP_PERMISSIONS_FLAG,
@@ -78,5 +79,18 @@ describe("CLI args and user config", () => {
     expect(parsed.agyArgs).toEqual([SKIP_PERMISSIONS_FLAG, "--effort", "high"]);
     expect(parsed.newSessionDir).toBe("~/workspace/demo");
     expect(parsed.showArchived).toBe(true);
+  });
+
+  test("supports 'agy-cc help', '-h', and '--help' with status icons and keybindings", () => {
+    expect(parseCliArgs(["help"])).toEqual({ help: true });
+    expect(parseCliArgs(["-h"])).toEqual({ help: true });
+    expect(parseCliArgs(["--help"])).toEqual({ help: true });
+
+    expect(HELP_TEXT).toContain("Status Icons:");
+    for (const glyph of ["?", "!", "◐", "★", "●", "•", "·", "○", "✕", "*"]) {
+      expect(HELP_TEXT).toContain(glyph);
+    }
+    expect(HELP_TEXT).toContain("F1 / Alt+?");
+    expect(HELP_TEXT).toContain("? Help");
   });
 });

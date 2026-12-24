@@ -58,6 +58,27 @@ describe("input parser", () => {
     expect(parseInputChunk("\x1b[9;5u")).toEqual([
       { kind: "global", action: "toggle-focus", raw: "\x1b[9;5u" },
     ]);
+    // Help toggle shortcuts: F1 (SS3, CSI, Kitty) and Alt+? (standard & Kitty)
+    expect(parseInputChunk("\x1bOP")).toEqual([
+      { kind: "global", action: "toggle-help", raw: "\x1bOP" },
+    ]);
+    expect(parseInputChunk("\x1b[11~")).toEqual([
+      { kind: "global", action: "toggle-help", raw: "\x1b[11~" },
+    ]);
+    expect(parseInputChunk("\x1b[1;1P")).toEqual([
+      { kind: "global", action: "toggle-help", raw: "\x1b[1;1P" },
+    ]);
+    expect(parseInputChunk("\x1b[57364u")).toEqual([
+      { kind: "global", action: "toggle-help", raw: "\x1b[57364u" },
+    ]);
+    expect(parseInputChunk("\x1b?")).toEqual([
+      { kind: "global", action: "toggle-help", raw: "\x1b?" },
+    ]);
+    expect(parseInputChunk("\x1b[63;3u")).toEqual([
+      { kind: "global", action: "toggle-help", raw: "\x1b[63;3u" },
+    ]);
+    // Plain '?' stays raw so it still types '?' inside live PTY prompts (sidebar handles '?' separately)
+    expect(parseInputChunk("?")).toEqual([{ kind: "raw", raw: "?" }]);
     // Shift+Up / Shift+Down for manual project group reordering
     expect(parseInputChunk("\x1b[1;2A")).toEqual([
       { kind: "special", name: "shift-up", raw: "\x1b[1;2A" },

@@ -127,12 +127,17 @@ done
       expect(setCookie).toContain("agy_cc_token=test-secret-token");
       expect(setCookie.toLowerCase()).toContain("httponly");
 
-      // Authenticated GET / serves SPA HTML
+      // Authenticated GET / serves SPA HTML (including Help modal & valid inline JS)
       const cookieHeader = setCookie.split(";")[0]!;
       const pageRes = await fetch(`${base}/`, { headers: { Cookie: cookieHeader } });
       expect(pageRes.status).toBe(200);
       const html = await pageRes.text();
       expect(html).toContain("AGY Command Center");
+      expect(html).toContain('id="help-modal"');
+      expect(html).toContain("Status Icons");
+      const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+      expect(scriptMatch).not.toBeNull();
+      expect(() => new Function(scriptMatch![1]!)).not.toThrow();
 
       // Authenticated workspace picker API works for arbitrary paths
       const wsRes = await fetch(`${base}/api/workspaces?q=${encodeURIComponent(workDir)}`, {

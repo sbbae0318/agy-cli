@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { Terminal } from "@xterm/headless";
-import { computeFooterButtons, computeLayout, ScreenRenderer } from "../src/renderer.ts";
+import {
+  computeFooterButtons,
+  computeHelpMetrics,
+  computeLayout,
+  getHelpTotalLines,
+  ScreenRenderer,
+} from "../src/renderer.ts";
 import { buildSidebarItems } from "../src/store.ts";
 import type { PtyRenderView, SessionRecord } from "../src/types.ts";
 import { displayWidth, stripAnsi } from "../src/unicode.ts";
@@ -49,11 +55,24 @@ describe("Stage 1: mobile responsive layout & HTML terminal renderer", () => {
       "quick-prev",
       "quick-next",
       "new-session",
+      "toggle-help",
     ]);
     for (const b of ptyBtns) {
       expect(b.startX).toBeGreaterThanOrEqual(2);
       expect(b.endX).toBeLessThan(mobilePty.cols);
     }
+
+    const mobileHelp = computeLayout(48, 28, "split", 52, "help");
+    const helpBtns = computeFooterButtons({
+      layout: mobileHelp,
+      focus: "help",
+      activeSessionId: "s1",
+      showArchived: false,
+      archivedCount: 2,
+      statusMessage: "",
+    });
+    expect(helpBtns.map((b) => b.action)).toEqual(["toggle-help"]);
+    expect(helpBtns[0]?.label).toBe("[✕ Close]");
 
     const mobileSidebar = computeLayout(36, 24, "list-only", 52, "sidebar");
     const sbBtns = computeFooterButtons({
@@ -321,6 +340,99 @@ describe("Stage 1: mobile responsive layout & HTML terminal renderer", () => {
     expect(groupedRows[2]).toContain("!1 ?1 ◐1 ●1");
     for (const r of groupedRows) {
       expect(displayWidth(r)).toBe(120);
+    }
+  });
+
+  test("ScreenRenderer renders scrollable Help overlay across desktop, fullscreen, and narrow screens with exact widths", () => {
+    const captureHelp = (
+      cols: number,
+      rows: number,
+      layoutMode: "split" | "pty-only",
+      helpScrollTop = 0
+    ): string[] => {
+      const renderer = new ScreenRenderer();
+      const layout = computeLayout(cols, rows, layoutMode, 52, "help");
+      let raw = "";
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = ((chunk: string | Uint8Array) => {
+        raw += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+        return true;
+      }) as typeof process.stdout.write;
+      try {
+        renderer.render({
+          layout,
+          focus: "help",
+          groupMode: "flat",
+          items: [],
+          selectedIndex: 0,
+          scrollTop: 0,
+          activeSessionId: null,
+          activePty: null,
+          livePtys: new Map(),
+          filterQuery: "",
+          showAll: false,
+          showArchived: false,
+          archivedCount: 0,
+          skipPermissions: false,
+          draggingDivider: false,
+          statusMessage: "",
+          spinnerFrame: 0,
+          newSessionCandidates: [],
+          newSessionIndex: 0,
+          newSessionScrollTop: 0,
+          newSessionQuery: "",
+          newSessionCursor: 0,
+          newSessionStatusHint: "",
+          helpScrollTop,
+        });
+      } finally {
+        process.stdout.write = origWrite;
+      }
+      const stripped = raw.replace(/\x1b\[\?2026[hl]|\x1b\[\?25[hl]/g, "");
+      return stripped
+        .split(/\x1b\[\d+;1H/)
+        .filter((p) => p.length > 0)
+        .map((p) => stripAnsi(p));
+    };
+
+    // Desktop split (120x24) — top shows Status Icons legend
+    const desktopTop = captureHelp(120, 24, "split", 0);
+    expect(desktopTop.length).toBe(24);
+    const topText = desktopTop.join("\n");
+    expect(topText).toContain("AGY CC Help");
+    expect(topText).toContain("STATUS ICONS");
+    for (const glyph of ["?", "!", "◐", "★", "●", "•", "·", "○", "✕", "*"]) {
+      expect(topText).toContain(glyph);
+    }
+    for (const r of desktopTop) {
+      expect(displayWidth(r)).toBe(120);
+    }
+
+    // Scrolled to bottom — shows Sidebar Keybindings & CLI Commands
+    const desktopLayout = computeLayout(120, 24, "split", 52, "help");
+    const metrics = computeHelpMetrics(desktopLayout);
+    const maxScroll = Math.max(0, getHelpTotalLines() - metrics.bodyVisibleRows);
+    expect(maxScroll).toBeGreaterThan(0);
+    const desktopBottom = captureHelp(120, 24, "split", maxScroll);
+    const bottomText = desktopBottom.join("\n");
+    expect(bottomText).toContain("SIDEBAR KEYBINDINGS");
+    expect(bottomText).toContain("CLI COMMANDS");
+    expect(bottomText).toContain("agy-cc help");
+    for (const r of desktopBottom) {
+      expect(displayWidth(r)).toBe(120);
+    }
+
+    // Fullscreen PTY (80x24) and ultra-narrow mobile portrait (32x16) maintain exact displayWidth
+    for (const [cols, rows, mode] of [
+      [80, 24, "pty-only"],
+      [32, 16, "split"],
+    ] as const) {
+      const rendered = captureHelp(cols, rows, mode, 0);
+      expect(rendered.length).toBe(rows);
+      expect(rendered.join("\n")).toContain("STATUS ICONS");
+      for (const r of rendered) {
+        expect(displayWidth(r)).toBe(cols);
+      }
     }
   });
 });

@@ -15,6 +15,7 @@ export type GlobalAction =
   | "scroll-up"
   | "scroll-down"
   | "new-session"
+  | "toggle-help"
   | "quit";
 
 export type KeyEvent =
@@ -138,6 +139,7 @@ export function parseInputChunk(chunk: string): KeyEvent[] {
         else if (ch === "D") events.push({ kind: "special", name: "left", raw: seq });
         else if (ch === "H") events.push({ kind: "special", name: "home", raw: seq });
         else if (ch === "F") events.push({ kind: "special", name: "end", raw: seq });
+        else if (ch === "P") events.push({ kind: "global", action: "toggle-help", raw: seq }); // F1
         else if (ch === "Q") events.push({ kind: "global", action: "toggle-focus", raw: seq }); // F2
         else events.push({ kind: "raw", raw: seq });
         i += seq.length;
@@ -166,6 +168,11 @@ export function parseInputChunk(chunk: string): KeyEvent[] {
       }
       if (second === "=" || second === "+") {
         events.push({ kind: "global", action: "resize-grow", raw: seq });
+        i += 2;
+        continue;
+      }
+      if (second === "?") {
+        events.push({ kind: "global", action: "toggle-help", raw: seq });
         i += 2;
         continue;
       }
@@ -222,6 +229,16 @@ function mapCsiSequence(seq: string): KeyEvent {
   }
   if (seq === "\x1b[1;4C" || seq === "\x1b[1;7C") {
     return { kind: "global", action: "resize-grow", raw: seq };
+  }
+
+  // Help toggle variants: F1 (\x1b[11~ / \x1b[1;1P / Kitty \x1b[57364u) and Kitty Alt+? (\x1b[63;3u)
+  if (
+    seq === "\x1b[11~" ||
+    seq === "\x1b[1;1P" ||
+    seq === "\x1b[57364u" ||
+    seq === "\x1b[63;3u"
+  ) {
+    return { kind: "global", action: "toggle-help", raw: seq };
   }
 
   // Easy CC ↔ Session focus toggle variants: F2 (\x1b[12~ / \x1b[1;1Q), Ctrl+Tab, Kitty Ctrl+Space

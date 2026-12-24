@@ -192,6 +192,8 @@ export interface RenderState {
   newSessionQuery: string;
   newSessionCursor: number;
   newSessionStatusHint: string;
+  /** Scroll offset for interactive Help overlay */
+  helpScrollTop?: number;
 }
 
 const SPINNER = ["◐", "◓", "◑", "◒"];
@@ -625,6 +627,7 @@ function buildRightWelcomeLines(state: RenderState): string[] {
   card.push(`${FG_CYAN}g${RST} / ${FG_CYAN}Shift+↑↓${RST}   Group by project (fixed order; ${FG_CYAN}K/J${RST} or ${FG_CYAN}Shift+↑↓${RST} reorders)`);
   card.push(`${FG_CYAN}d${RST} / ${FG_CYAN}u${RST} / ${FG_CYAN}h${RST}       Hide/Archive session · Undo · View hidden`);
   card.push(`${FG_CYAN}Ctrl+\\${RST} / ${FG_CYAN}[]${RST}    Toggle fullscreen PTY · Resize sidebar (or drag │)`);
+  card.push(`${FG_MAGENTA}?${RST} / ${FG_CYAN}F1${RST}         Help — status icons & all keybindings`);
 
   const startY = Math.max(1, Math.floor((h - card.length) / 2));
   const padX = Math.max(2, Math.min(6, Math.floor((w - 58) / 2)));
@@ -835,6 +838,190 @@ function buildNewSessionModal(state: RenderState): {
   return { lines, cursorX, cursorY };
 }
 
+export interface HelpModalMetrics {
+  originX: number; // 0-based x origin of modal pane
+  width: number;
+  height: number;
+  padX: number;
+  bodyStartRow: number; // 0-based row where scrollable body starts
+  bodyVisibleRows: number;
+  /** 1-based row of header containing [✕] close button */
+  headerRowY: number;
+  /** 1-based inclusive X range of [✕] close button */
+  closeBtnStartX: number;
+  closeBtnEndX: number;
+}
+
+export function computeHelpMetrics(layout: LayoutMetrics): HelpModalMetrics {
+  const inRight = layout.ptyCols > 0;
+  const originX = inRight ? layout.ptyX : 0;
+  const width = inRight ? layout.ptyCols : layout.sidebarCols;
+  const height = layout.ptyRows;
+  const padX = width >= 40 ? 2 : 1;
+  const bodyStartRow = 3;
+  const bodyVisibleRows = Math.max(1, height - bodyStartRow - 1);
+  const closeBtnEndX = originX + width - padX;
+  const closeBtnStartX = closeBtnEndX - 2; // "[✕]" is 3 cols wide
+  return {
+    originX,
+    width,
+    height,
+    padX,
+    bodyStartRow,
+    bodyVisibleRows,
+    headerRowY: 2, // 0-based row 1 -> 1-based y = 2
+    closeBtnStartX,
+    closeBtnEndX,
+  };
+}
+
+type HelpEntry =
+  | { kind: "section"; title: string }
+  | { kind: "icon"; glyph: string; color: string; desc: string }
+  | { kind: "key"; keys: string; desc: string }
+  | { kind: "blank" };
+
+const HELP_ENTRIES: HelpEntry[] = [
+  { kind: "section", title: "STATUS ICONS" },
+  { kind: "icon", glyph: "?", color: `${BOLD}${FG_MAGENTA}`, desc: "Waiting for your answer (ask_question / clarifying prompt)" },
+  { kind: "icon", glyph: "!", color: `${BOLD}${FG_RED}`, desc: "Needs approval / sign-in (tool permission, command, auth)" },
+  { kind: "icon", glyph: "◐", color: FG_YELLOW, desc: "Working / running (active turn, bg task, or subagents)" },
+  { kind: "icon", glyph: "★", color: FG_CYAN, desc: "Live PTY idle/done with unread output or newer reply" },
+  { kind: "icon", glyph: "●", color: FG_GREEN, desc: "Live attached PTY (idle / ready, already read)" },
+  { kind: "icon", glyph: "•", color: FG_CYAN, desc: "Saved session on disk (detached) with unread reply" },
+  { kind: "icon", glyph: "·", color: FG_DIM, desc: "Saved session on disk (detached; opens via agy -r)" },
+  { kind: "icon", glyph: "○", color: FG_DIM, desc: "Exited PTY process" },
+  { kind: "icon", glyph: "✕", color: `${BOLD}${FG_RED}`, desc: "Error state" },
+  { kind: "icon", glyph: "*", color: `${BOLD}${FG_CYAN}`, desc: "Left edge marker: currently open active session" },
+  { kind: "icon", glyph: "REP/RD", color: FG_MUTED, desc: "Last agent reply age / last time you viewed session" },
+  { kind: "blank" },
+  { kind: "section", title: "GLOBAL KEYBINDINGS (ANYWHERE)" },
+  { kind: "key", keys: "F1 / Alt+?", desc: "Toggle this Help overlay" },
+  { kind: "key", keys: "Ctrl+G / F2 / Ctrl+Space", desc: "Toggle focus: Sidebar ↔ Session PTY (Ctrl+Tab, Alt+←→)" },
+  { kind: "key", keys: "Alt+↑ / Alt+↓", desc: "Quick-switch previous / next session" },
+  { kind: "key", keys: "Alt+N", desc: "New session launcher (any project or directory)" },
+  { kind: "key", keys: "Ctrl+\\", desc: "Toggle fullscreen PTY (Split ↔ Fullscreen)" },
+  { kind: "key", keys: "Alt+- / Alt+=", desc: "Shrink / widen sidebar (or drag │ divider)" },
+  { kind: "key", keys: "Shift+PgUp / PgDn", desc: "Scroll active PTY scrollback history" },
+  { kind: "key", keys: "Alt+Q", desc: "Detach cleanly (sessions keep running in daemon)" },
+  { kind: "blank" },
+  { kind: "section", title: "SIDEBAR KEYBINDINGS" },
+  { kind: "key", keys: "↑↓ / k j / PgUp PgDn", desc: "Move selection (Home / End to jump)" },
+  { kind: "key", keys: "Enter / Tab / →", desc: "Open & focus session (or expand/collapse group)" },
+  { kind: "key", keys: "/", desc: "Filter by project, title, path, or ID (Esc clear)" },
+  { kind: "key", keys: "g", desc: "Toggle Flat aligned ↔ Grouped by project" },
+  { kind: "key", keys: "Shift+↑↓ / K J / { }", desc: "Move project group up / down (Grouped mode)" },
+  { kind: "key", keys: "n", desc: "Start new session (Tab complete/drill, Ctrl+W up)" },
+  { kind: "key", keys: "d / Delete", desc: "Hide/archive session (in Hidden view: restore)" },
+  { kind: "key", keys: "u / h", desc: "Undo last hide / Toggle Hidden sessions ([HID])" },
+  { kind: "key", keys: "x", desc: "Stop running PTY for selected session (keeps history)" },
+  { kind: "key", keys: "[ ] / = 0", desc: "Shrink / widen sidebar / reset to default width" },
+  { kind: "key", keys: "a / r", desc: "Toggle all (incl. subagents) / Refresh catalog" },
+  { kind: "key", keys: "?", desc: "Toggle this Help overlay" },
+  { kind: "key", keys: "q", desc: "Detach from daemon (use 'agy-cc --kill' to stop all)" },
+  { kind: "blank" },
+  { kind: "section", title: "CLI COMMANDS" },
+  { kind: "key", keys: "agy-cc help / --help", desc: "Print status icons, keybindings & CLI options" },
+  { kind: "key", keys: "agy-cc --status / --kill", desc: "Inspect or stop background daemon & all live PTYs" },
+  { kind: "key", keys: "agy-cc web / --list", desc: "Start Mobile/Desktop Web UI / Print session table" },
+];
+
+export function getHelpTotalLines(): number {
+  return HELP_ENTRIES.length;
+}
+
+function renderHelpEntryLine(entry: HelpEntry, width: number, padX: number): string {
+  const pad = " ".repeat(padX);
+  const innerW = Math.max(1, width - padX * 2);
+  if (entry.kind === "blank") {
+    return `${BG_MODAL}${" ".repeat(width)}${RST}`;
+  }
+  if (entry.kind === "section") {
+    const label = padRightDisplay(entry.title, innerW);
+    return `${BG_MODAL}${pad}${BOLD}${FG_PURPLE}${label}${RST}${BG_MODAL}${pad}${RST}`;
+  }
+  if (entry.kind === "icon") {
+    const iconColW = innerW >= 42 ? 9 : 8;
+    const glyphBudget = Math.max(1, iconColW - 2);
+    const glyphPlain = truncateDisplay(entry.glyph, glyphBudget);
+    const glyphPad = " ".repeat(Math.max(0, glyphBudget - displayWidth(glyphPlain)));
+    const descW = Math.max(1, innerW - iconColW - 1);
+    const descStr = padRightDisplay(entry.desc, descW);
+    return `${BG_MODAL}${pad}  ${entry.color}${glyphPlain}${RST}${BG_MODAL}${glyphPad} ${FG_TEXT}${descStr}${pad}${RST}`;
+  }
+  const keyColW =
+    innerW >= 66 ? 25 : innerW >= 50 ? 20 : innerW >= 38 ? 15 : Math.max(6, Math.floor(innerW * 0.36));
+  const keyStr = padRightDisplay(entry.keys, keyColW);
+  const descW = Math.max(1, innerW - 2 - keyColW - 1);
+  const descStr = padRightDisplay(entry.desc, descW);
+  return `${BG_MODAL}${pad}  ${FG_CYAN}${keyStr}${RST}${BG_MODAL} ${FG_TEXT}${descStr}${pad}${RST}`;
+}
+
+function buildHelpModal(state: RenderState): string[] {
+  const metrics = computeHelpMetrics(state.layout);
+  const w = metrics.width;
+  const h = metrics.height;
+  const padX = metrics.padX;
+  const pad = " ".repeat(padX);
+  const innerW = Math.max(1, w - padX * 2);
+  const lines: string[] = Array.from({ length: h }, () => `${BG_MODAL}${" ".repeat(w)}${RST}`);
+
+  const total = HELP_ENTRIES.length;
+  const visible = metrics.bodyVisibleRows;
+  const maxScroll = Math.max(0, total - visible);
+  const scrollTop = Math.max(0, Math.min(state.helpScrollTop ?? 0, maxScroll));
+
+  // Row 1: Header + scroll indicator + [✕]
+  if (h > 1) {
+    const rangePlain =
+      maxScroll > 0
+        ? `${scrollTop + 1}-${Math.min(total, scrollTop + visible)}/${total} `
+        : "";
+    const closePlain = "[✕]";
+    const rightW = displayWidth(rangePlain) + displayWidth(closePlain);
+    const titleBudget = Math.max(1, innerW - rightW - 1);
+    const titleRaw =
+      innerW >= 46
+        ? "AGY CC Help — Status Icons & Keybindings"
+        : innerW >= 26
+          ? "AGY CC Help — Icons & Keys"
+          : "AGY CC Help";
+    const titleStr = padRightDisplay(titleRaw, titleBudget);
+    const sep = innerW > rightW ? " " : "";
+    const rightAnsi = `${FG_MUTED}${rangePlain}${FG_CYAN}${closePlain}`;
+    if (innerW <= rightW + 1) {
+      lines[1] = `${BG_MODAL}${pad}${BOLD}${FG_CYAN}${padRightDisplay(titleRaw, innerW)}${RST}${BG_MODAL}${pad}${RST}`;
+    } else {
+      lines[1] = `${BG_MODAL}${pad}${BOLD}${FG_CYAN}${titleStr}${RST}${BG_MODAL}${sep}${rightAnsi}${RST}${BG_MODAL}${pad}${RST}`;
+    }
+  }
+
+  // Row 2: Divider
+  if (h > 2) {
+    lines[2] = `${BG_MODAL}${pad}${FG_DIM}${"─".repeat(innerW)}${pad}${RST}`;
+  }
+
+  // Scrollable body: Rows 3 .. h - 2
+  for (let i = 0; i < visible; i++) {
+    const y = metrics.bodyStartRow + i;
+    if (y >= h - 1) break;
+    const entry = HELP_ENTRIES[scrollTop + i];
+    if (!entry) break;
+    lines[y] = renderHelpEntryLine(entry, w, padX);
+  }
+
+  // Bottom hint bar
+  if (h > 0) {
+    const hint =
+      maxScroll > 0
+        ? "↑↓/jk Scroll · PgUp/PgDn Page · ? / F1 / Esc / q Close"
+        : "Press ? / F1 / Esc / q to close";
+    lines[h - 1] = `${BG_MODAL}${pad}${FG_MUTED}${padRightDisplay(hint, innerW)}${pad}${RST}`;
+  }
+
+  return lines;
+}
+
 export type FooterButtonAction =
   | "open-sidebar"
   | "open-pty"
@@ -842,7 +1029,8 @@ export type FooterButtonAction =
   | "quick-next"
   | "new-session"
   | "hide-or-restore"
-  | "toggle-hidden";
+  | "toggle-hidden"
+  | "toggle-help";
 
 export interface FooterButton {
   action: FooterButtonAction;
@@ -869,11 +1057,14 @@ export function computeFooterButtons(state: {
   const { layout, focus } = state;
   const defs: Array<{ action: FooterButtonAction; label: string; accent?: string }> = [];
 
-  if (focus === "pty" && (layout.mode === "pty-only" || layout.isNarrow)) {
+  if (focus === "help" && (layout.mode === "pty-only" || layout.isNarrow)) {
+    defs.push({ action: "toggle-help", label: "[✕ Close]", accent: `${BOLD}${FG_CYAN}` });
+  } else if (focus === "pty" && (layout.mode === "pty-only" || layout.isNarrow)) {
     defs.push({ action: "open-sidebar", label: "[◀ CC]", accent: `${BOLD}${FG_CYAN}` });
     defs.push({ action: "quick-prev", label: "[▲]", accent: FG_TEXT });
     defs.push({ action: "quick-next", label: "[▼]", accent: FG_TEXT });
     defs.push({ action: "new-session", label: "[+]", accent: FG_GREEN });
+    defs.push({ action: "toggle-help", label: "[?]", accent: FG_MAGENTA });
   } else if (focus === "sidebar" && layout.isNarrow) {
     if (state.activeSessionId) {
       defs.push({ action: "open-pty", label: "[▶ PTY]", accent: `${BOLD}${FG_GREEN}` });
@@ -893,6 +1084,7 @@ export function computeFooterButtons(state: {
           : "[Hid]",
       accent: FG_PURPLE,
     });
+    defs.push({ action: "toggle-help", label: "[?]", accent: FG_MAGENTA });
   } else {
     return [];
   }
@@ -951,18 +1143,20 @@ function buildFooterLine(state: RenderState): string {
       activePty && activePty.scrollOffset > 0
         ? ` [SCROLL +${activePty.scrollOffset} | Shift+PgDn]`
         : "";
-    left = ` Ctrl+G / F2 / Ctrl+Space CC | Alt+↑↓ Switch | Alt+N New | Ctrl+\\ Fullscreen${scrollTag}`;
+    left = ` Ctrl+G / F2 CC | Alt+↑↓ Switch | Alt+N New | Ctrl+\\ Full | F1 Help${scrollTag}`;
   } else if (focus === "filter") {
     left = " Type to filter sessions | Enter Confirm | Esc Clear";
   } else if (focus === "new-session") {
     left = " Type filter or any path (/... ~/... ./...) | Tab Complete | Enter Start | Esc Cancel";
+  } else if (focus === "help") {
+    left = " HELP | ↑↓/jk Scroll | PgUp/PgDn Page | ? / F1 / Esc / q Close";
   } else if (state.showArchived) {
-    left = " HIDDEN VIEW | ↑↓ Move | Enter Open | d/u Restore | / Filter | h/Esc Back | q Detach";
+    left = " HIDDEN VIEW | ↑↓ Move | Enter Open | d/u Restore | / Filter | h/Esc Back | ? Help | q Detach";
   } else if (state.groupMode === "grouped") {
-    left = " ↑↓ Move | Enter/Tab Open | Shift+↑↓/JK Reorder | d Hide | g Flat | / Filter | n New | q Detach";
+    left = " ↑↓ Move | Enter Open | Shift+↑↓/JK Reorder | d Hide | g Flat | / Filter | n New | ? Help | q Detach";
   } else {
     const hidTag = state.archivedCount > 0 ? `h Hid(${state.archivedCount})` : "h Hid";
-    left = ` ↑↓ Move | Enter/Tab Open | d Hide | ${hidTag} | / Filter | g Group | n New | x Stop | q Detach`;
+    left = ` ↑↓ Move | Enter Open | d Hide | ${hidTag} | / Filter | g Group | n New | x Stop | ? Help | q Detach`;
   }
 
   const maxRightW = Math.max(0, Math.floor(w * 0.45));
@@ -996,13 +1190,18 @@ export class ScreenRenderer {
 
     let rightLines: string[] = [];
     let modalRender: { lines: string[]; cursorX: number; cursorY: number } | null = null;
+    let helpLines: string[] | null = null;
     if (focus === "new-session") {
       modalRender = buildNewSessionModal(state);
+    } else if (focus === "help") {
+      helpLines = buildHelpModal(state);
     }
 
     if (layout.ptyCols > 0) {
       if (modalRender) {
         rightLines = modalRender.lines;
+      } else if (helpLines) {
+        rightLines = helpLines;
       } else if (activePty) {
         rightLines = [];
         for (let y = 0; y < layout.ptyRows; y++) {
@@ -1017,6 +1216,8 @@ export class ScreenRenderer {
       if (layout.mode === "list-only") {
         if (modalRender) {
           lines.push(modalRender.lines[y] ?? " ".repeat(layout.cols));
+        } else if (helpLines) {
+          lines.push(helpLines[y] ?? " ".repeat(layout.cols));
         } else {
           lines.push(sidebarLines[y] ?? " ".repeat(layout.cols));
         }

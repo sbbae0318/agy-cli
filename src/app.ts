@@ -13,9 +13,11 @@ import { PtySession } from "./pty-session.ts";
 import { defaultPtyStateDir, planPtyRebindings } from "./pty-tracker.ts";
 import {
   computeFooterButtons,
+  computeHelpMetrics,
   computeLayout,
   computeModalMetrics,
   effectiveSessionState,
+  getHelpTotalLines,
   ScreenRenderer,
   type FooterButtonAction,
   type LayoutMetrics,
@@ -105,6 +107,10 @@ export class CommandCenterApp {
   private newSessionBaseCwd = process.cwd();
   private newSessionReturnFocus: "sidebar" | "pty" = "sidebar";
   private newSessionSeq = 0;
+
+  // Interactive Help modal state
+  private helpScrollTop = 0;
+  private helpReturnFocus: "sidebar" | "pty" = "sidebar";
   private tempSessionMeta = new Map<
     string,
     { cwd: string; createdAtMs: number; knownIdsAtLaunch: Set<string> }
@@ -449,6 +455,8 @@ export class CommandCenterApp {
     this.ensureSelectionVisible(layout);
     if (this.focus === "new-session") {
       this.ensureNewSessionVisible(layout);
+    } else if (this.focus === "help") {
+      this.clampHelpScroll(layout);
     }
     this.scheduleRender();
   };
@@ -484,6 +492,7 @@ export class CommandCenterApp {
           if (this.focus === "pty") this.navigateLeft();
           else if (this.focus === "sidebar") this.navigateRight();
           else if (this.focus === "new-session") this.closeNewSessionModal();
+          else if (this.focus === "help") this.closeHelpModal();
           else if (this.focus === "filter") {
             this.focus = "sidebar";
             this.scheduleRender();
@@ -497,17 +506,21 @@ export class CommandCenterApp {
           return;
         case "quick-prev":
           if (this.focus === "new-session") this.moveNewSessionSelection(-1);
+          else if (this.focus === "help") this.scrollHelpBy(-1);
           else this.quickSwitchSession(-1);
           return;
         case "quick-next":
           if (this.focus === "new-session") this.moveNewSessionSelection(1);
+          else if (this.focus === "help") this.scrollHelpBy(1);
           else this.quickSwitchSession(1);
           return;
         case "scroll-up":
-          this.scrollActivePty(6);
+          if (this.focus === "help") this.scrollHelpBy(-6);
+          else this.scrollActivePty(6);
           return;
         case "scroll-down":
-          this.scrollActivePty(-6);
+          if (this.focus === "help") this.scrollHelpBy(6);
+          else this.scrollActivePty(-6);
           return;
         case "new-session":
           if (this.focus === "new-session") {
@@ -515,6 +528,9 @@ export class CommandCenterApp {
           } else {
             this.openNewSessionModal();
           }
+          return;
+        case "toggle-help":
+          this.toggleHelpModal();
           return;
       }
     }
@@ -555,6 +571,11 @@ export class CommandCenterApp {
 
     if (this.focus === "new-session") {
       this.handleNewSessionKey(ev);
+      return;
+    }
+
+    if (this.focus === "help") {
+      this.handleHelpKey(ev);
       return;
     }
 
@@ -601,6 +622,9 @@ export class CommandCenterApp {
         return;
       case "toggle-hidden":
         this.toggleArchivedView();
+        return;
+      case "toggle-help":
+        this.toggleHelpModal();
         return;
     }
   }
@@ -724,6 +748,55 @@ export class CommandCenterApp {
       } else {
         return;
       }
+    }
+
+    // Mouse routing while Help modal is open
+    if (this.focus === "help") {
+      const helpMetrics = computeHelpMetrics(layout);
+      const inHelp =
+        ev.x > helpMetrics.originX &&
+        ev.x <= helpMetrics.originX + helpMetrics.width &&
+        ev.y >= 1 &&
+        ev.y <= helpMetrics.height;
+
+      if (ev.button === 64 || ev.button === 65) {
+        const dir = ev.button === 64 ? -1 : 1;
+        if (inHelp) {
+          this.scrollHelpBy(dir * 3);
+        } else if (inSidebar) {
+          this.moveSelection(dir * 3);
+        }
+        return;
+      }
+
+      if (isMotion) return;
+
+      if (ev.button === 0 && !ev.release) {
+        if (
+          inSidebar &&
+          ev.y === 1 &&
+          ev.x >= layout.sidebarCols - 3 &&
+          ev.x <= layout.sidebarCols
+        ) {
+          this.openNewSessionModal();
+          return;
+        }
+        if (
+          inHelp &&
+          ev.y === helpMetrics.headerRowY &&
+          ev.x >= helpMetrics.closeBtnStartX &&
+          ev.x <= helpMetrics.closeBtnEndX
+        ) {
+          this.closeHelpModal();
+          return;
+        }
+        if (inSidebar) {
+          this.focus = "sidebar";
+          this.renderer.invalidate();
+          this.scheduleRender();
+        }
+      }
+      return;
     }
 
     // Mouse wheel up (64) / down (65)
@@ -969,6 +1042,8 @@ export class CommandCenterApp {
     } else if (ch === "=" || ch === "0") {
       this.setSidebarWidth(DEFAULT_SIDEBAR_WIDTH, true);
       this.flashStatus(`Sidebar width reset: ${this.opts.sidebarWidth} cols`);
+    } else if (ch === "?") {
+      this.openHelpModal();
     }
   }
 
@@ -1019,9 +1094,119 @@ export class CommandCenterApp {
     }
   }
 
+  private openHelpModal(): void {
+    this.helpReturnFocus =
+      this.focus === "pty" && this.getActivePty()
+        ? "pty"
+        : this.focus === "new-session"
+          ? this.newSessionReturnFocus
+          : "sidebar";
+    if (this.focus === "pty") {
+      this.setActivePtyFlag(false);
+    }
+    this.helpScrollTop = 0;
+    this.focus = "help";
+    this.renderer.invalidate();
+    this.scheduleRender();
+  }
+
+  private closeHelpModal(): void {
+    const target =
+      this.helpReturnFocus === "pty" && this.getActivePty() ? "pty" : "sidebar";
+    this.focus = target;
+    if (target === "pty") {
+      this.setActivePtyFlag(true);
+      if (this.isNarrowTerminal()) {
+        this.layoutMode = "pty-only";
+      }
+    } else if (this.isNarrowTerminal()) {
+      this.layoutMode = "list-only";
+    }
+    this.renderer.invalidate();
+    this.scheduleRender();
+  }
+
+  private toggleHelpModal(): void {
+    if (this.focus === "help") {
+      this.closeHelpModal();
+    } else {
+      this.openHelpModal();
+    }
+  }
+
+  private clampHelpScroll(layout: LayoutMetrics): void {
+    const metrics = computeHelpMetrics(layout);
+    const maxScroll = Math.max(0, getHelpTotalLines() - metrics.bodyVisibleRows);
+    this.helpScrollTop = Math.max(0, Math.min(this.helpScrollTop, maxScroll));
+  }
+
+  private scrollHelpBy(delta: number): void {
+    const layout = this.getLayout();
+    const metrics = computeHelpMetrics(layout);
+    const maxScroll = Math.max(0, getHelpTotalLines() - metrics.bodyVisibleRows);
+    const next = Math.max(0, Math.min(maxScroll, this.helpScrollTop + delta));
+    if (next !== this.helpScrollTop) {
+      this.helpScrollTop = next;
+      this.scheduleRender();
+    }
+  }
+
+  private handleHelpKey(ev: KeyEvent): void {
+    const page = Math.max(1, computeHelpMetrics(this.getLayout()).bodyVisibleRows - 2);
+    if (ev.kind === "special") {
+      switch (ev.name) {
+        case "escape":
+        case "enter":
+          this.closeHelpModal();
+          return;
+        case "up":
+          this.scrollHelpBy(-1);
+          return;
+        case "down":
+          this.scrollHelpBy(1);
+          return;
+        case "pgup":
+          this.scrollHelpBy(-page);
+          return;
+        case "pgdn":
+          this.scrollHelpBy(page);
+          return;
+        case "home":
+          this.scrollHelpBy(-10000);
+          return;
+        case "end":
+          this.scrollHelpBy(10000);
+          return;
+      }
+      return;
+    }
+
+    if (ev.kind !== "raw") return;
+    const ch = ev.raw;
+    if (ch === "?" || ch === "q" || ch === "Q" || ch === "\x03") {
+      this.closeHelpModal();
+    } else if (ch === "k") {
+      this.scrollHelpBy(-1);
+    } else if (ch === "j") {
+      this.scrollHelpBy(1);
+    } else if (ch === "g") {
+      this.scrollHelpBy(-10000);
+    } else if (ch === "G") {
+      this.scrollHelpBy(10000);
+    } else if (ch === " ") {
+      this.scrollHelpBy(page);
+    } else if (ch === "b") {
+      this.scrollHelpBy(-page);
+    }
+  }
+
   private openNewSessionModal(): void {
     this.newSessionReturnFocus =
-      this.focus === "pty" && this.getActivePty() ? "pty" : "sidebar";
+      this.focus === "pty" && this.getActivePty()
+        ? "pty"
+        : this.focus === "help"
+          ? this.helpReturnFocus
+          : "sidebar";
     if (this.focus === "pty") {
       this.setActivePtyFlag(false);
     }
@@ -1356,7 +1541,7 @@ export class CommandCenterApp {
   }
 
   private navigateLeft(): void {
-    if (this.focus === "new-session") {
+    if (this.focus === "new-session" || this.focus === "help") {
       if (this.isNarrowTerminal()) {
         this.layoutMode = "list-only";
       } else if (this.layoutMode === "pty-only") {
@@ -1407,6 +1592,10 @@ export class CommandCenterApp {
 
   private navigateRight(): void {
     if (this.focus === "new-session" || this.focus === "filter") {
+      return;
+    }
+    if (this.focus === "help") {
+      this.closeHelpModal();
       return;
     }
 
@@ -2217,6 +2406,7 @@ export class CommandCenterApp {
         newSessionQuery: this.newSessionQuery,
         newSessionCursor: this.newSessionCursor,
         newSessionStatusHint: this.newSessionStatusHint,
+        helpScrollTop: this.helpScrollTop,
       });
     }, 16);
   }

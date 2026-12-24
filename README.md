@@ -83,6 +83,9 @@ You can also specify a custom bin directory: `./install.sh /usr/local/bin`.
 # Start interactive PTY Command Center (auto-starts or reattaches to background daemon)
 agy-cc
 
+# Print status icons legend, keybindings, and CLI options
+agy-cc help
+
 # Check background daemon & live running sessions
 agy-cc --status
 
@@ -153,6 +156,7 @@ When `dangerouslySkipPermissions` is enabled, the bottom status bar shows `[skip
 | `Ctrl+\` | Toggle Sidebar (`Split ↔ Fullscreen PTY`) |
 | `Alt+-` / `Alt+=` | Shrink / widen left CC sidebar (`Shift+Alt+←/→` and `Ctrl+Alt+←/→` also supported) |
 | `Shift+PgUp` / `PgDn` | Scroll right-pane PTY scrollback history |
+| `F1` / `Alt+?` | Toggle interactive Help overlay (status icons & all keybindings) |
 | `Alt+Q` | Detach from daemon cleanly (keeps running sessions alive; use `agy-cc --kill` to stop all) |
 
 ### Sidebar Focused
@@ -171,6 +175,7 @@ When `dangerouslySkipPermissions` is enabled, the bottom status bar shows `[skip
 | `[` / `]` | Shrink / widen sidebar width (`=` or `0` resets to default) |
 | `a` | Toggle interactive sessions vs all (including subagents/workflows) |
 | `r` | Refresh session catalog from disk |
+| `?` | Toggle interactive Help overlay (status icons & all keybindings) |
 | `q` | Detach from daemon cleanly (or quit in `--no-daemon` mode) |
 
 ### New Session Launcher (`n` / `Alt+N` / `[+]`)
@@ -185,7 +190,7 @@ When `dangerouslySkipPermissions` is enabled, the bottom status bar shows `[skip
 | `Esc` / `Ctrl+C` | Cancel and return to previous focus (Sidebar or live PTY) |
 
 ### Mouse & Mobile Touch (SSH TUI)
-- **Mobile / narrow screens (`< 72 cols`)**: Tap any session once to open fullscreen PTY; tap **`[◀ CC]`**, **`[▲]`**, **`[▼]`**, **`[+]`** on the bottom bar to navigate without `Alt`/`Ctrl` chords.
+- **Mobile / narrow screens (`< 72 cols`)**: Tap any session once to open fullscreen PTY; tap **`[◀ CC]`**, **`[▲]`**, **`[▼]`**, **`[+]`**, **`[?]`** on the bottom bar to navigate or open Help without `Alt`/`Ctrl` chords.
 - **Click `[+]`** in the sidebar header to open or close the New Session launcher.
 - **Drag the `│` divider** left or right to resize the left Command Center sidebar live.
 - **Click** a session in the sidebar to preview/attach; **double-click** (or click the right pane) to focus the `agy` PTY.

@@ -271,6 +271,13 @@ export const WEB_UI_HTML = `<!doctype html>
   .badge-dir { color: var(--cyan); }
   .badge-question { color: var(--magenta); border: 1px solid #f778ba66; }
   .badge-blocked { color: var(--red); border: 1px solid #f8514966; }
+  .help-body { padding: 12px 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; font-size: 12.5px; }
+  .help-sec h4 { margin: 0 0 8px; font-size: 11.5px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--purple); }
+  .help-grid { display: flex; flex-direction: column; gap: 6px; }
+  .help-item { display: flex; align-items: baseline; gap: 10px; line-height: 1.4; }
+  .help-icon { width: 46px; flex-shrink: 0; font-family: var(--mono); font-size: 13px; text-align: center; }
+  .help-key { width: 150px; flex-shrink: 0; font-family: var(--mono); font-size: 11.5px; color: var(--cyan); }
+  .help-desc { flex: 1; color: var(--text); }
 
   /* Toast */
   .toast {
@@ -318,6 +325,7 @@ export const WEB_UI_HTML = `<!doctype html>
         <span id="live-pill" class="badge">●0</span>
       </div>
       <div class="sb-actions">
+        <button id="btn-help" class="btn" title="Help — Status icons &amp; shortcuts (?)">?</button>
         <button id="btn-refresh" class="btn" title="Refresh">↻</button>
         <button id="btn-new" class="btn btn-primary" title="New session">+ New</button>
       </div>
@@ -346,6 +354,7 @@ export const WEB_UI_HTML = `<!doctype html>
         <button id="btn-top-new" class="btn btn-accent" title="New session">+</button>
         <button id="btn-stop" class="btn btn-danger" title="Stop running PTY" style="display:none">■</button>
         <button id="btn-mode" class="btn" title="Toggle Prompt Bar / Direct Terminal Keyboard">⌨</button>
+        <button id="btn-top-help" class="btn" title="Help — Status icons &amp; shortcuts">?</button>
       </div>
     </header>
 
@@ -408,6 +417,56 @@ export const WEB_UI_HTML = `<!doctype html>
   </div>
 </div>
 
+<!-- Help Modal (Status Icons & Shortcuts) -->
+<div id="help-modal" class="backdrop">
+  <div class="modal">
+    <div class="modal-hdr">
+      <h3>AGY CC Help — Status Icons &amp; Shortcuts</h3>
+      <button id="btn-help-close" class="btn">✕</button>
+    </div>
+    <div class="help-body">
+      <div class="help-sec">
+        <h4>Status Icons</h4>
+        <div class="help-grid">
+          <div class="help-item"><span class="help-icon g-question">?</span><span class="help-desc">Waiting for your answer (<code>ask_question</code> / clarifying prompt)</span></div>
+          <div class="help-item"><span class="help-icon g-blocked">!</span><span class="help-desc">Needs approval / sign-in (tool permission, command confirmation, auth)</span></div>
+          <div class="help-item"><span class="help-icon g-working">◐</span><span class="help-desc">Working / running (active turn, background task, or subagents)</span></div>
+          <div class="help-item"><span class="help-icon g-done">★</span><span class="help-desc">Live PTY idle/done with unread output or newer reply (<code>REP &gt; RD</code>)</span></div>
+          <div class="help-item"><span class="help-icon g-idle">●</span><span class="help-desc">Live attached PTY (idle / ready, already read)</span></div>
+          <div class="help-item"><span class="help-icon g-unread">•</span><span class="help-desc">Saved session on disk (detached) with unread reply</span></div>
+          <div class="help-item"><span class="help-icon g-detached">·</span><span class="help-desc">Saved session on disk (detached; opens via <code>agy -r</code> on demand)</span></div>
+          <div class="help-item"><span class="help-icon g-detached">○</span><span class="help-desc">Exited PTY process</span></div>
+          <div class="help-item"><span class="help-icon g-blocked">✕</span><span class="help-desc">Error state</span></div>
+          <div class="help-item"><span class="help-icon g-done">*</span><span class="help-desc">TUI left-edge marker: currently open active session</span></div>
+          <div class="help-item"><span class="help-icon" style="color:var(--muted)">REP/RD</span><span class="help-desc">Time since last agent reply / time since you last viewed the session</span></div>
+        </div>
+      </div>
+      <div class="help-sec">
+        <h4>TUI Global Shortcuts</h4>
+        <div class="help-grid">
+          <div class="help-item"><span class="help-key">F1 / Alt+?</span><span class="help-desc">Toggle Help overlay anywhere (<code>?</code> in Sidebar)</span></div>
+          <div class="help-item"><span class="help-key">Ctrl+G / F2 / Ctrl+Space</span><span class="help-desc">Toggle focus between Sidebar and Session PTY</span></div>
+          <div class="help-item"><span class="help-key">Alt+↑ / Alt+↓</span><span class="help-desc">Quick-switch previous / next session</span></div>
+          <div class="help-item"><span class="help-key">Alt+N</span><span class="help-desc">Start new session in any project or directory</span></div>
+          <div class="help-item"><span class="help-key">Ctrl+\\</span><span class="help-desc">Toggle Split ↔ Fullscreen PTY</span></div>
+          <div class="help-item"><span class="help-key">Alt+- / Alt+=</span><span class="help-desc">Resize sidebar (or drag divider)</span></div>
+          <div class="help-item"><span class="help-key">Shift+PgUp / PgDn</span><span class="help-desc">Scroll PTY scrollback history</span></div>
+          <div class="help-item"><span class="help-key">Alt+Q / q</span><span class="help-desc">Detach cleanly (live sessions stay running in daemon)</span></div>
+        </div>
+      </div>
+      <div class="help-sec">
+        <h4>TUI Sidebar &amp; CLI</h4>
+        <div class="help-grid">
+          <div class="help-item"><span class="help-key">↑↓ / jk / Enter</span><span class="help-desc">Navigate and open session (or toggle project group)</span></div>
+          <div class="help-item"><span class="help-key">/ · g · Shift+↑↓</span><span class="help-desc">Filter · Flat/Grouped · Reorder project group</span></div>
+          <div class="help-item"><span class="help-key">d · u · h · x</span><span class="help-desc">Hide · Undo · Hidden view · Stop running PTY</span></div>
+          <div class="help-item"><span class="help-key">agy-cc help</span><span class="help-desc">Print status icons, keybindings &amp; CLI options in terminal</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div id="toast" class="toast"></div>
 <span id="cell-measure">MMMMMMMMMM</span>
 
@@ -446,6 +505,7 @@ export const WEB_UI_HTML = `<!doctype html>
   const elScrollPill = $("scroll-pill");
   const elToast = $("toast");
   const elModal = $("new-modal");
+  const elHelpModal = $("help-modal");
   const elNewInput = $("new-path-input");
   const elCandList = $("cand-list");
   const elPathHint = $("new-path-hint");
@@ -1151,6 +1211,41 @@ export const WEB_UI_HTML = `<!doctype html>
   function closeNewModal() {
     elModal.classList.remove("open");
   }
+
+  function openHelpModal() {
+    openDrawer(false);
+    elHelpModal.classList.add("open");
+  }
+  function closeHelpModal() {
+    elHelpModal.classList.remove("open");
+  }
+  function toggleHelpModal() {
+    if (elHelpModal.classList.contains("open")) closeHelpModal();
+    else openHelpModal();
+  }
+
+  $("btn-help").onclick = toggleHelpModal;
+  $("btn-top-help").onclick = toggleHelpModal;
+  $("btn-help-close").onclick = closeHelpModal;
+  elHelpModal.addEventListener("click", (e) => { if (e.target === elHelpModal) closeHelpModal(); });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "F1") {
+      e.preventDefault();
+      toggleHelpModal();
+      return;
+    }
+    if (e.key === "Escape" && elHelpModal.classList.contains("open")) {
+      e.preventDefault();
+      closeHelpModal();
+      return;
+    }
+    const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : "";
+    const inInput = tag === "input" || tag === "textarea" || e.target === elTerm;
+    if (!inInput && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === "?") {
+      e.preventDefault();
+      toggleHelpModal();
+    }
+  });
 
   $("btn-new").onclick = openNewModal;
   $("btn-top-new").onclick = openNewModal;

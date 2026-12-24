@@ -103,11 +103,12 @@ export function loadUserConfig(configPath: string): UserConfig {
   }
 }
 
-const HELP_TEXT = `agy-cc — PTY-embedded Command Center for Google Antigravity CLI (agy)
+export const HELP_TEXT = `agy-cc — PTY-embedded Command Center for Google Antigravity CLI (agy)
 
 Usage:
   agy-cc [options] [-- <extra agy flags...>]
   agy-cc web [--web-host 0.0.0.0] [--web-port 4567]
+  agy-cc status | kill | help
 
 Daemon & Background Sessions:
   By default, agy-cc runs a lightweight background daemon so pressing q / Alt+Q
@@ -140,12 +141,26 @@ Options:
   --socket <path>                    Override daemon Unix socket path
   --agy-bin <path>                   Override agy binary (default: agy)
   --data-dir <path>                  Override AGY data dir (default: ~/.gemini/antigravity-cli)
-  -h, --help                         Show this help
+  help, -h, --help                   Show this help (status icons, keybindings & options)
 
 Config (~/.config/agy-cc/config.json):
   { "dangerouslySkipPermissions": true, "agyArgs": [], "groupMode": "flat" }
 
+Status Icons:
+  ?   (magenta) Waiting for your answer (ask_question / clarifying question)
+  !   (red)     Needs approval / sign-in (tool permission, command confirmation, auth)
+  ◐   (yellow)  Working / running (active turn, background task, or running subagents)
+  ★   (cyan)    Live PTY idle/done with unread output or newer reply (REP > RD)
+  ●   (green)   Live attached PTY (idle / ready, already read)
+  •   (cyan)    Saved session on disk (detached) with unread reply
+  ·   (dim)     Saved session on disk (detached; opens with agy -r on demand)
+  ○   (dim)     Exited PTY process
+  ✕   (red)     Error state
+  *   (left)    Currently open active session in the right pane
+  REP / RD      Time since last agent reply / time since you last viewed the session
+
 Keybindings:
+  F1 / Alt+?                Toggle interactive Help overlay (status icons & keybindings)
   Ctrl+G / Ctrl+Space / F2  Toggle focus between AGY CC Sidebar ↔ Session PTY (Ctrl+Tab also supported)
   Alt+↑ / Alt+↓             Quick-switch to prev/next session from anywhere
   Alt+N                     Open New Session launcher from anywhere (any project or path)
@@ -153,8 +168,8 @@ Keybindings:
   Alt+- / Alt+=             Shrink / widen left CC sidebar (or drag │ divider with mouse)
   Shift+PgUp / PgDn         Scroll right-pane PTY scrollback history
   Alt+Q / q                 Detach cleanly (keeps live sessions running in background daemon)
-  Sidebar: ↑↓/jk Move · Enter/Tab Open · d Hide · u Undo · h Hid · g Group · Shift+↑↓/JK Reorder Project · n New · x Stop
-  Mobile (<72 cols): Tap session to open fullscreen · Tap [◀ CC] [▲] [▼] [+] on bottom bar
+  Sidebar: ↑↓/jk Move · Enter/Tab Open · ? Help · d Hide · u Undo · h Hid · g Group · Shift+↑↓/JK Reorder · n New · x Stop
+  Mobile (<72 cols): Tap session to open fullscreen · Tap [◀ CC] [▲] [▼] [+] [?] on bottom bar
 `;
 
 export function parseCliArgs(
@@ -169,7 +184,7 @@ export function parseCliArgs(
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === "--") break;
-    if (arg === "-h" || arg === "--help") {
+    if (arg === "-h" || arg === "--help" || (arg === "help" && i === 0)) {
       return { help: true };
     }
     if (arg === "--config" && argv[i + 1]) {
