@@ -173,6 +173,7 @@ export const WEB_UI_HTML = `<!doctype html>
     background: var(--bg-panel); border-bottom: 1px solid var(--border); flex-shrink: 0;
   }
   .menu-btn { display: none; }
+  .mobile-back-btn { display: none; }
   .top-info { flex: 1; min-width: 0; }
   .top-title { font-size: 13px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .top-sub { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); }
@@ -308,15 +309,16 @@ export const WEB_UI_HTML = `<!doctype html>
     font-family: var(--mono); font-size: 13px; line-height: 1.28; white-space: pre;
   }
 
-  /* Responsive Mobile Layout (< 820px) */
-  @media (max-width: 820px) {
+  /* Responsive Mobile / Phone Portrait Layout (fullscreen-only AGY CC <-> AGY Prompt) */
+  @media (max-width: 820px), (orientation: portrait) and (max-width: 1024px) {
     .menu-btn { display: inline-flex; }
+    .mobile-back-btn.show { display: inline-flex; }
     .sidebar {
-      position: fixed; top: 0; bottom: 0; left: 0; width: min(86vw, 350px);
-      transform: translateX(-100%); transition: transform 0.18s ease-out;
-      box-shadow: 4px 0 24px rgba(0,0,0,0.6);
+      position: fixed; inset: 0; width: 100vw; max-width: 100vw; border-right: 0;
+      transform: translateX(-100%); transition: transform 0.16s ease-out;
     }
     .sidebar.open { transform: translateX(0); }
+    .drawer-mask.show { display: none; }
     #term, #cell-measure { font-size: 11.5px; line-height: 1.26; }
     .t-row { height: 1.26em; }
   }
@@ -332,6 +334,7 @@ export const WEB_UI_HTML = `<!doctype html>
         <span id="live-pill" class="badge">●0</span>
       </div>
       <div class="sb-actions">
+        <button id="btn-close-cc" class="btn btn-accent mobile-back-btn" title="Return to active AGY prompt">▶ PTY</button>
         <button id="btn-help" class="btn" title="Help — Status icons &amp; shortcuts (?)">?</button>
         <button id="btn-refresh" class="btn" title="Refresh">↻</button>
         <button id="btn-new" class="btn btn-primary" title="New session">+ New</button>
@@ -502,6 +505,7 @@ export const WEB_UI_HTML = `<!doctype html>
     ws: null,
     reconnectTimer: null,
     candidates: [],
+    initialMobileViewSynced: false,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -521,7 +525,8 @@ export const WEB_UI_HTML = `<!doctype html>
   const elCandList = $("cand-list");
   const elPathHint = $("new-path-hint");
 
-  const isMobile = () => window.matchMedia("(max-width: 820px)").matches;
+  const MOBILE_MQ = "(max-width: 820px), (orientation: portrait) and (max-width: 1024px)";
+  const isMobile = () => window.matchMedia(MOBILE_MQ).matches;
   state.directMode = !isMobile() && !("ontouchstart" in window);
 
   function syncInputMode() {
@@ -531,8 +536,16 @@ export const WEB_UI_HTML = `<!doctype html>
   syncInputMode();
 
   function openDrawer(open) {
+    if (open) {
+      if (document.activeElement === elPrompt || document.activeElement === elTerm) {
+        document.activeElement.blur();
+      }
+    }
     elSidebar.classList.toggle("open", open);
     elMask.classList.toggle("show", open);
+    if (!open) {
+      requestAnimationFrame(() => measureTermSize());
+    }
   }
 
   let toastTimer = null;
@@ -586,6 +599,7 @@ export const WEB_UI_HTML = `<!doctype html>
   }
   new ResizeObserver(() => measureTermSize()).observe(elTermWrap);
   window.addEventListener("resize", () => measureTermSize());
+  window.addEventListener("orientationchange", () => setTimeout(() => measureTermSize(), 120));
 
   function sendWs(obj) {
     if (state.ws && state.ws.readyState === WebSocket.OPEN) {
@@ -617,6 +631,12 @@ export const WEB_UI_HTML = `<!doctype html>
         } else if (state.activeSessionId && !state.ptys.has(state.activeSessionId)) {
           if (state.activeSessionId.startsWith("new-session-") && msg.lastActiveSessionId && state.ptys.has(msg.lastActiveSessionId)) {
             state.activeSessionId = msg.lastActiveSessionId;
+          }
+        }
+        if (!state.initialMobileViewSynced) {
+          state.initialMobileViewSynced = true;
+          if (isMobile() && !state.activeSessionId) {
+            openDrawer(true);
           }
         }
         renderSidebar();
@@ -1019,6 +1039,7 @@ export const WEB_UI_HTML = `<!doctype html>
     if (rec) {
       elWelcome.style.display = "none";
       elTerm.style.display = "block";
+      $("btn-close-cc").classList.add("show");
       const g = glyphFor(rec, pty);
       const waitTag =
         g.state === "blocked"
@@ -1030,6 +1051,7 @@ export const WEB_UI_HTML = `<!doctype html>
     } else {
       elWelcome.style.display = "flex";
       elTerm.style.display = "none";
+      $("btn-close-cc").classList.remove("show");
       $("top-title").textContent = "AGY Command Center";
       $("top-sub").textContent = "Select a session or tap + New";
       $("btn-stop").style.display = "none";
@@ -1144,6 +1166,7 @@ export const WEB_UI_HTML = `<!doctype html>
 
   // Wire UI buttons
   $("btn-menu").onclick = () => openDrawer(!elSidebar.classList.contains("open"));
+  $("btn-close-cc").onclick = () => openDrawer(false);
   $("btn-welcome-list").onclick = () => openDrawer(true);
   elMask.onclick = () => openDrawer(false);
   $("btn-refresh").onclick = () => sendWs({ type: "refresh" });

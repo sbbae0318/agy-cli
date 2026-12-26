@@ -98,7 +98,8 @@ export interface PtyRenderView {
 
 export const DEFAULT_SIDEBAR_WIDTH = 52;
 export const DEFAULT_WEB_PORT = 4567;
-export const NARROW_BREAKPOINT_COLS = 72;
+export const NARROW_BREAKPOINT_COLS = 100;
+export const PORTRAIT_MAX_COLS = 116;
 
 export interface AppOptions {
   agyDataDir: string;

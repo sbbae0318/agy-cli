@@ -135,6 +135,9 @@ done
       expect(html).toContain("AGY Command Center");
       expect(html).toContain('id="help-modal"');
       expect(html).toContain('id="tab-starred"');
+      expect(html).toContain('id="btn-close-cc"');
+      expect(html).toContain("width: 100vw");
+      expect(html).toContain("orientation: portrait");
       expect(html).toContain("Status Icons");
       const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
       expect(scriptMatch).not.toBeNull();

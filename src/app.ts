@@ -18,6 +18,7 @@ import {
   computeModalMetrics,
   effectiveSessionState,
   getHelpTotalLines,
+  isFullscreenOnlyViewport,
   ScreenRenderer,
   type FooterButtonAction,
   type LayoutMetrics,
@@ -34,7 +35,6 @@ import {
 } from "./store.ts";
 import {
   DEFAULT_SIDEBAR_WIDTH,
-  NARROW_BREAKPOINT_COLS,
   type AppOptions,
   type FocusTarget,
   type GroupMode,
@@ -158,7 +158,9 @@ export class CommandCenterApp {
   }
 
   private isNarrowTerminal(): boolean {
-    return (process.stdout.columns || 120) < NARROW_BREAKPOINT_COLS;
+    const cols = process.stdout.columns || 120;
+    const rows = process.stdout.rows || 36;
+    return isFullscreenOnlyViewport(cols, rows);
   }
 
   private getLayout(): LayoutMetrics {
@@ -353,8 +355,8 @@ export class CommandCenterApp {
           this.activeSessionId = null;
           if (this.focus === "pty") {
             this.focus = "sidebar";
-            if (this.layoutMode === "pty-only") {
-              this.layoutMode = this.isNarrowTerminal() ? "list-only" : "split";
+            if (!this.isNarrowTerminal() && this.layoutMode === "pty-only") {
+              this.layoutMode = "split";
             }
           }
         }
@@ -388,9 +390,7 @@ export class CommandCenterApp {
     this.activeSessionId = sessionId;
     if (focusPty) {
       this.focus = "pty";
-      if (this.isNarrowTerminal()) {
-        this.layoutMode = "pty-only";
-      } else if (this.layoutMode === "list-only") {
+      if (!this.isNarrowTerminal() && this.layoutMode === "list-only") {
         this.layoutMode = "split";
       }
     }
@@ -591,30 +591,40 @@ export class CommandCenterApp {
     this.handleSidebarKey(ev);
   }
 
+  private enterSidebarFocus(): void {
+    if (this.activeSessionId) {
+      this.markSessionRead(this.activeSessionId, false);
+    }
+    this.setActivePtyFlag(false);
+    this.focus = "sidebar";
+    if (!this.isNarrowTerminal() && this.layoutMode === "pty-only") {
+      this.layoutMode = "split";
+    }
+    this.onResize();
+  }
+
+  private enterPtyFocus(): void {
+    const activePty = this.getActivePty();
+    if (this.activeSessionId && activePty && activePty.isRunning()) {
+      this.focus = "pty";
+      if (!this.isNarrowTerminal() && this.layoutMode === "list-only") {
+        this.layoutMode = "split";
+      }
+      this.markSessionRead(this.activeSessionId, false);
+      this.setActivePtyFlag(true);
+      this.onResize();
+    } else {
+      this.activateSelectedItem(true);
+    }
+  }
+
   private handleFooterButtonClick(action: FooterButtonAction): void {
     switch (action) {
       case "open-sidebar":
-        if (this.activeSessionId) {
-          this.markSessionRead(this.activeSessionId, false);
-        }
-        this.setActivePtyFlag(false);
-        this.focus = "sidebar";
-        this.layoutMode = this.isNarrowTerminal() ? "list-only" : "split";
-        this.onResize();
+        this.enterSidebarFocus();
         return;
       case "open-pty":
-        if (this.activeSessionId && this.getActivePty()) {
-          this.focus = "pty";
-          if (this.isNarrowTerminal()) {
-            this.layoutMode = "pty-only";
-          } else if (this.layoutMode === "list-only") {
-            this.layoutMode = "split";
-          }
-          this.setActivePtyFlag(true);
-          this.onResize();
-        } else {
-          this.activateSelectedItem(true);
-        }
+        this.enterPtyFocus();
         return;
       case "quick-prev":
         this.quickSwitchSession(-1);
@@ -636,6 +646,20 @@ export class CommandCenterApp {
         return;
       case "toggle-help":
         this.toggleHelpModal();
+        return;
+      case "close-overlay":
+        if (this.focus === "new-session") this.closeNewSessionModal();
+        else if (this.focus === "help") this.closeHelpModal();
+        return;
+      case "confirm-filter":
+        this.focus = "sidebar";
+        this.scheduleRender();
+        return;
+      case "clear-filter":
+        this.filterQuery = "";
+        this.focus = "sidebar";
+        this.rebuildItems();
+        this.scheduleRender();
         return;
     }
   }
@@ -668,11 +692,23 @@ export class CommandCenterApp {
         archivedCount: this.getArchivedCount(),
         statusMessage: this.statusMessage,
       });
+      // Exact hit first
       for (const btn of buttons) {
         if (ev.x >= btn.startX && ev.x <= btn.endX) {
           this.handleFooterButtonClick(btn.action);
           return;
         }
+      }
+      // Mobile touch forgiveness: ±1 cell adjacent padding
+      for (const btn of buttons) {
+        if (ev.x >= btn.startX - 1 && ev.x <= btn.endX + 1) {
+          this.handleFooterButtonClick(btn.action);
+          return;
+        }
+      }
+      // On phone/fullscreen PTY, tapping anywhere else on the bottom bar returns to AGY CC
+      if (this.focus === "pty" && (layout.isNarrow || layout.mode === "pty-only")) {
+        this.enterSidebarFocus();
       }
       return;
     }
@@ -736,7 +772,8 @@ export class CommandCenterApp {
             if (clickedIdx >= 0 && clickedIdx < this.newSessionCandidates.length) {
               const now = Date.now();
               const isDouble =
-                clickedIdx === this.lastModalClickIdx && now - this.lastModalClickAtMs < 400;
+                clickedIdx === this.lastModalClickIdx &&
+                (layout.isNarrow || now - this.lastModalClickAtMs < 400);
               this.lastModalClickIdx = clickedIdx;
               this.lastModalClickAtMs = now;
               this.newSessionIndex = clickedIdx;
@@ -969,22 +1006,14 @@ export class CommandCenterApp {
             this.rebuildItems();
             this.flashStatus("Showing active sessions");
           } else if (this.getActivePty()) {
-            this.focus = "pty";
-            if (this.isNarrowTerminal()) {
-              this.layoutMode = "pty-only";
-              this.onResize();
-            } else {
-              this.scheduleRender();
-            }
+            this.enterPtyFocus();
           }
           return;
         case "delete":
           this.archiveOrRestoreSelectedSession();
           return;
         case "tab":
-          if (this.getActivePty()) {
-            this.navigateRight();
-          }
+          this.navigateRight();
           return;
       }
       return;
@@ -1133,11 +1162,8 @@ export class CommandCenterApp {
     this.focus = target;
     if (target === "pty") {
       this.setActivePtyFlag(true);
-      if (this.isNarrowTerminal()) {
-        this.layoutMode = "pty-only";
-      }
-    } else if (this.isNarrowTerminal()) {
-      this.layoutMode = "list-only";
+      this.onResize();
+      return;
     }
     this.renderer.invalidate();
     this.scheduleRender();
@@ -1253,11 +1279,8 @@ export class CommandCenterApp {
     this.focus = target;
     if (target === "pty") {
       this.setActivePtyFlag(true);
-      if (this.isNarrowTerminal()) {
-        this.layoutMode = "pty-only";
-      }
-    } else if (this.isNarrowTerminal()) {
-      this.layoutMode = "list-only";
+      this.onResize();
+      return;
     }
     this.renderer.invalidate();
     this.scheduleRender();
@@ -1473,9 +1496,7 @@ export class CommandCenterApp {
     }
 
     const isNarrow = this.isNarrowTerminal();
-    if (isNarrow) {
-      this.layoutMode = "pty-only";
-    } else if (this.layoutMode === "list-only") {
+    if (!isNarrow && this.layoutMode === "list-only") {
       this.layoutMode = "split";
     }
     this.focus = "pty";
@@ -1562,9 +1583,7 @@ export class CommandCenterApp {
 
   private navigateLeft(): void {
     if (this.focus === "new-session" || this.focus === "help") {
-      if (this.isNarrowTerminal()) {
-        this.layoutMode = "list-only";
-      } else if (this.layoutMode === "pty-only") {
+      if (!this.isNarrowTerminal() && this.layoutMode === "pty-only") {
         this.layoutMode = "split";
       }
       this.focus = "sidebar";
@@ -1578,14 +1597,8 @@ export class CommandCenterApp {
     }
 
     if (this.isNarrowTerminal()) {
-      if (this.focus === "pty" || this.layoutMode === "pty-only") {
-        if (this.activeSessionId) {
-          this.markSessionRead(this.activeSessionId, false);
-        }
-        this.setActivePtyFlag(false);
-        this.layoutMode = "list-only";
-        this.focus = "sidebar";
-        this.onResize();
+      if (this.focus === "pty") {
+        this.enterSidebarFocus();
       }
       return;
     }
@@ -1620,14 +1633,7 @@ export class CommandCenterApp {
     }
 
     if (this.isNarrowTerminal()) {
-      if (this.getActivePty()) {
-        this.layoutMode = "pty-only";
-        this.focus = "pty";
-        this.setActivePtyFlag(true);
-        this.onResize();
-      } else {
-        this.activateSelectedItem(true);
-      }
+      this.enterPtyFocus();
       return;
     }
 
@@ -1659,12 +1665,12 @@ export class CommandCenterApp {
 
   private toggleSidebar(): void {
     if (this.isNarrowTerminal()) {
-      if (this.focus === "pty" || this.layoutMode === "pty-only") {
-        this.navigateLeft();
-      } else if (this.getActivePty()) {
-        this.navigateRight();
+      if (this.focus === "pty") {
+        this.enterSidebarFocus();
+      } else if (this.focus === "sidebar") {
+        this.enterPtyFocus();
       } else {
-        this.flashStatus("Open a session first");
+        this.enterSidebarFocus();
       }
       return;
     }
@@ -1719,9 +1725,7 @@ export class CommandCenterApp {
 
     const isNarrow = this.isNarrowTerminal();
     if (focusPty) {
-      if (isNarrow) {
-        this.layoutMode = "pty-only";
-      } else if (this.layoutMode === "list-only") {
+      if (!isNarrow && this.layoutMode === "list-only") {
         this.layoutMode = "split";
       }
       this.focus = "pty";
@@ -1935,8 +1939,8 @@ export class CommandCenterApp {
       if (this.focus === "pty") {
         this.focus = "sidebar";
       }
-      if (this.layoutMode === "pty-only") {
-        this.layoutMode = this.isNarrowTerminal() ? "list-only" : "split";
+      if (!this.isNarrowTerminal() && this.layoutMode === "pty-only") {
+        this.layoutMode = "split";
       }
     }
 
@@ -2106,8 +2110,8 @@ export class CommandCenterApp {
       if (this.focus === "pty") {
         this.focus = "sidebar";
       }
-      if (this.layoutMode === "pty-only") {
-        this.layoutMode = this.isNarrowTerminal() ? "list-only" : "split";
+      if (!this.isNarrowTerminal() && this.layoutMode === "pty-only") {
+        this.layoutMode = "split";
       }
     }
 

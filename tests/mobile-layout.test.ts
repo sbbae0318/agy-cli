@@ -5,6 +5,7 @@ import {
   computeHelpMetrics,
   computeLayout,
   getHelpTotalLines,
+  isFullscreenOnlyViewport,
   ScreenRenderer,
 } from "../src/renderer.ts";
 import { buildSidebarItems } from "../src/store.ts";
@@ -13,42 +14,73 @@ import { displayWidth, stripAnsi } from "../src/unicode.ts";
 import { serializeXtermRowHtml } from "../src/xterm-render.ts";
 
 describe("Stage 1: mobile responsive layout & HTML terminal renderer", () => {
-  test("narrow terminal (< 72 cols) switches split between list-only and pty-only by focus", () => {
+  test("phone / portrait / narrow viewports always enforce fullscreen-only mode driven by focus", () => {
+    // Classic narrow phone (50x30)
     const mobileList = computeLayout(50, 30, "split", 52, "sidebar");
     expect(mobileList.isNarrow).toBe(true);
     expect(mobileList.mode).toBe("list-only");
     expect(mobileList.sidebarCols).toBe(50);
     expect(mobileList.ptyCols).toBe(0);
 
-    // Crucial fix: focusing PTY on narrow mobile screen MUST render fullscreen pty-only!
     const mobilePty = computeLayout(50, 30, "split", 52, "pty");
     expect(mobilePty.isNarrow).toBe(true);
     expect(mobilePty.mode).toBe("pty-only");
     expect(mobilePty.sidebarCols).toBe(0);
     expect(mobilePty.ptyCols).toBe(50);
 
+    // Modern phone portrait with small font (78x55, keyboard closed) & keyboard open (78x24)
+    expect(isFullscreenOnlyViewport(78, 55)).toBe(true);
+    expect(isFullscreenOnlyViewport(78, 24)).toBe(true);
+    expect(isFullscreenOnlyViewport(95, 30)).toBe(true);
+    // High-DPI portrait phone (108x68 -> cols <= 116 && cols < rows * 2)
+    expect(isFullscreenOnlyViewport(108, 68)).toBe(true);
+
+    // Crucial: even if requestedMode is stale ("pty-only" while focus="sidebar", or "list-only" while focus="pty"),
+    // phone/portrait viewports ALWAYS sync fullscreen mode strictly to active focus!
+    const desyncToList = computeLayout(80, 52, "pty-only", 52, "sidebar");
+    expect(desyncToList.isNarrow).toBe(true);
+    expect(desyncToList.mode).toBe("list-only");
+    expect(desyncToList.sidebarCols).toBe(80);
+    expect(desyncToList.ptyCols).toBe(0);
+
+    const desyncToPty = computeLayout(80, 52, "list-only", 52, "pty");
+    expect(desyncToPty.isNarrow).toBe(true);
+    expect(desyncToPty.mode).toBe("pty-only");
+    expect(desyncToPty.sidebarCols).toBe(0);
+    expect(desyncToPty.ptyCols).toBe(80);
+
     // Super narrow 32-col portrait screen stays within exact bounds
     const tiny = computeLayout(32, 24, "split", 52, "sidebar");
     expect(tiny.cols).toBe(32);
     expect(tiny.sidebarCols).toBe(32);
 
-    // Wide terminal (>= 72 cols) stays in split mode
+    // Desktop landscape terminals (>= 100 cols and landscape aspect ratio) stay in split mode
+    const laptop = computeLayout(100, 35, "split", 52, "pty");
+    expect(laptop.isNarrow).toBe(false);
+    expect(laptop.mode).toBe("split");
+
     const desktop = computeLayout(120, 36, "split", 52, "pty");
     expect(desktop.isNarrow).toBe(false);
     expect(desktop.mode).toBe("split");
     expect(desktop.sidebarCols).toBe(52);
     expect(desktop.ptyCols).toBe(67);
+
+    // Large desktop portrait monitor (> 116 cols) still allows split
+    const largePortrait = computeLayout(140, 80, "split", 52, "pty");
+    expect(largePortrait.isNarrow).toBe(false);
+    expect(largePortrait.mode).toBe("split");
   });
 
-  test("computeFooterButtons exposes non-overflowing touch hitboxes on mobile & fullscreen PTY", () => {
+  test("computeFooterButtons stays visible even during statusMessage toasts and covers overlays", () => {
     const mobilePty = computeLayout(48, 28, "pty-only", 52, "pty");
+    // Even with a transient status toast active, [◀ CC] and switching controls MUST stay clickable!
     const ptyBtns = computeFooterButtons({
       layout: mobilePty,
       focus: "pty",
       activeSessionId: "s1",
       showArchived: false,
       archivedCount: 2,
-      statusMessage: "",
+      statusMessage: "Reattached to daemon (3 live sessions)",
     });
     expect(ptyBtns.map((b) => b.action)).toEqual([
       "open-sidebar",
@@ -74,6 +106,28 @@ describe("Stage 1: mobile responsive layout & HTML terminal renderer", () => {
     expect(helpBtns.map((b) => b.action)).toEqual(["toggle-help"]);
     expect(helpBtns[0]?.label).toBe("[✕ Close]");
 
+    const mobileNew = computeLayout(48, 28, "split", 52, "new-session");
+    const newBtns = computeFooterButtons({
+      layout: mobileNew,
+      focus: "new-session",
+      activeSessionId: "s1",
+      showArchived: false,
+      archivedCount: 2,
+      statusMessage: "",
+    });
+    expect(newBtns.map((b) => b.action)).toEqual(["close-overlay"]);
+
+    const mobileFilter = computeLayout(48, 28, "split", 52, "filter");
+    const filterBtns = computeFooterButtons({
+      layout: mobileFilter,
+      focus: "filter",
+      activeSessionId: "s1",
+      showArchived: false,
+      archivedCount: 2,
+      statusMessage: "",
+    });
+    expect(filterBtns.map((b) => b.action)).toEqual(["confirm-filter", "clear-filter"]);
+
     const mobileSidebar = computeLayout(36, 24, "list-only", 52, "sidebar");
     const sbBtns = computeFooterButtons({
       layout: mobileSidebar,
@@ -81,7 +135,7 @@ describe("Stage 1: mobile responsive layout & HTML terminal renderer", () => {
       activeSessionId: "s1",
       showArchived: false,
       archivedCount: 3,
-      statusMessage: "",
+      statusMessage: "★ Starred session",
     });
     expect(sbBtns.length).toBeGreaterThanOrEqual(3);
     expect(sbBtns[0]?.action).toBe("open-pty");

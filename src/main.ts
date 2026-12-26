@@ -171,7 +171,7 @@ Keybindings:
   Shift+PgUp / PgDn         Scroll right-pane PTY scrollback history
   Alt+Q / q                 Detach cleanly (keeps live sessions running in background daemon)
   Sidebar: ↑↓/jk Move · Enter/Tab Open · s Star · S Starred · ? Help · Del Hide · u Undo · h Hid · g Group · Shift+↑↓/JK Reorder · n New · x Stop
-  Mobile (<72 cols): Tap session to open fullscreen · Tap [◀ CC] [▲] [▼] [+] [?] on bottom bar
+  Mobile/Portrait (<100 cols or portrait): Auto fullscreen-only (AGY CC ↔ AGY prompt) · Tap [◀ CC] / [▶ PTY] / bottom bar or Ctrl+G / Ctrl+\
 `;
 
 export function parseCliArgs(

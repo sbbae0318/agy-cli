@@ -32,9 +32,9 @@ A **PTY-embedded Command Center TUI** for Google Antigravity CLI (`agy`) — bro
 - **Zero `tmux` dependency + Persistent Background Daemon**: Embeds real `agy` CLI processes directly using native `Bun.Terminal` PTYs and `@xterm/headless` inside a lightweight Unix-socket background daemon (`~/.cache/agy-cc/daemon.sock`, `0600`).
   - Pressing **`q` or `Alt+Q` detaches cleanly** while all running `agy` sessions keep executing in the background (with full screen state, scrollback, and in-progress turns preserved).
   - Run `agy-cc` again to reattach instantaneously, `agy-cc --status` to inspect running sessions, or `agy-cc --kill` to stop the daemon and all child PTYs (or pass `--no-daemon` for single-process mode).
-- **Mobile-responsive TUI (`< 72 cols`)**: Automatically switches between fullscreen session list and fullscreen `agy` PTY on narrow mobile SSH terminals (Termius, Blink, Termux) — tap any session once to open fullscreen, and tap **`[◀ CC] [▲] [▼] [+]`** on the bottom bar without needing `Alt`/`Ctrl` chords.
+- **Mobile & Phone Portrait Auto-Fullscreen (`< 100 cols` or portrait aspect ratio)**: Automatically operates in **fullscreen-only mode** (fullscreen AGY CC list ↔ fullscreen AGY prompt, never cramped side-by-side split) on mobile SSH terminals (Termius, Blink, Termux) — tap any session once to open fullscreen PTY, and tap **`[◀ CC]`** (or anywhere on the bottom bar) / **`[▶ PTY]`** / `Ctrl+G` / `Ctrl+\` to switch back and forth cleanly (buttons stay visible even during toast notices).
 - **Built-in Mobile & Desktop Web UI (`agy-cc web` / `--web`)**: Zero-CDN, self-contained responsive Web App backed by the exact same live daemon PTY pool:
-  - Slide-over Command Center drawer on mobile, split view on desktop.
+  - Fullscreen AGY CC ↔ fullscreen AGY prompt switching on phones and portrait viewports (`☰ CC` / `▶ PTY`), split view on desktop.
   - Native mobile Korean/CJK IME prompt composer + quick TUI key chips (`Esc`, `Tab`, `⇧Tab`, arrows, `Ctrl+C`, `PgUp`/`PgDn`) + toggleable direct terminal keyboard mode.
   - TrueColor HTML terminal streaming over WebSocket with line-level diffs, New Session arbitrary-path browser, and Hide/Undo/Hidden controls.
   - Automatic random access-token authentication (`HttpOnly` cookie) whenever bound to a non-loopback address (`--web-host 0.0.0.0`).
@@ -196,7 +196,7 @@ When `dangerouslySkipPermissions` is enabled, the bottom status bar shows `[skip
 | `Esc` / `Ctrl+C` | Cancel and return to previous focus (Sidebar or live PTY) |
 
 ### Mouse & Mobile Touch (SSH TUI)
-- **Mobile / narrow screens (`< 72 cols`)**: Tap any session once to open fullscreen PTY; tap **`[◀ CC]`**, **`[▲]`**, **`[▼]`**, **`[+]`**, **`[?]`** on the bottom bar to navigate or open Help without `Alt`/`Ctrl` chords.
+- **Mobile / phone portrait screens (`< 100 cols` or portrait ratio)**: Always runs fullscreen-only (AGY CC ↔ AGY prompt). Tap any session once to open fullscreen PTY; tap **`[◀ CC]`** (or the bottom bar) / **`[▶ PTY]`**, **`[▲]`**, **`[▼]`**, **`[+]`**, **`[?]`** to switch without `Alt`/`Ctrl` chords.
 - **Click `[+]`** in the sidebar header to open or close the New Session launcher.
 - **Drag the `│` divider** left or right to resize the left Command Center sidebar live.
 - **Click** a session in the sidebar to preview/attach; **double-click** (or click the right pane) to focus the `agy` PTY.

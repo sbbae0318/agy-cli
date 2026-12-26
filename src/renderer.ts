@@ -8,6 +8,7 @@ import {
 } from "./store.ts";
 import {
   NARROW_BREAKPOINT_COLS,
+  PORTRAIT_MAX_COLS,
   type BlockedKind,
   type FocusTarget,
   type GroupMode,
@@ -64,6 +65,22 @@ export interface LayoutMetrics {
   sidebarBodyRows: number;
 }
 
+/**
+ * Detect mobile / phone / portrait / compact terminals that should ALWAYS run
+ * fullscreen-only (AGY CC list OR active AGY PTY, never side-by-side split).
+ *
+ * Since terminal cells are roughly 2× taller than wide:
+ * - `cols < 100` covers phones in portrait (even with soft keyboard open) and narrow panes.
+ * - `cols <= 116 && cols < rows * 2` covers high-DPI portrait phones with small fonts (e.g. 104×68).
+ */
+export function isFullscreenOnlyViewport(cols: number, rows: number): boolean {
+  const safeCols = Math.max(30, cols);
+  const safeRows = Math.max(10, rows);
+  if (safeCols < NARROW_BREAKPOINT_COLS) return true;
+  if (safeCols <= PORTRAIT_MAX_COLS && safeCols < safeRows * 2) return true;
+  return false;
+}
+
 export function computeLayout(
   cols: number,
   rows: number,
@@ -74,12 +91,14 @@ export function computeLayout(
   const safeCols = Math.max(30, cols);
   const safeRows = Math.max(10, rows);
   const bodyRows = safeRows - 1; // Reserve bottom row for status/hint bar
-  const isNarrow = safeCols < NARROW_BREAKPOINT_COLS;
+  const isNarrow = isFullscreenOnlyViewport(safeCols, safeRows);
 
-  // On narrow/mobile terminals (< 72 cols), collapse split automatically based on active focus:
-  // sidebar/filter/new-session -> list-only, live PTY -> pty-only fullscreen!
+  // On phone / portrait / compact terminals, ALWAYS operate in fullscreen-only mode
+  // strictly driven by active focus (never split, never desynced from focus!):
+  // - focus === "pty" -> fullscreen active AGY prompt (`pty-only`)
+  // - sidebar / filter / new-session / help -> fullscreen AGY CC (`list-only`)
   let mode = requestedMode;
-  if (mode === "split" && isNarrow) {
+  if (isNarrow) {
     mode = focus === "pty" ? "pty-only" : "list-only";
   }
 
@@ -1075,7 +1094,10 @@ export type FooterButtonAction =
   | "toggle-star"
   | "hide-or-restore"
   | "toggle-hidden"
-  | "toggle-help";
+  | "toggle-help"
+  | "close-overlay"
+  | "confirm-filter"
+  | "clear-filter";
 
 export interface FooterButton {
   action: FooterButtonAction;
@@ -1087,8 +1109,9 @@ export interface FooterButton {
 }
 
 /**
- * Compute clickable/tappable footer buttons for narrow/mobile terminals and fullscreen PTY mode
- * so mobile SSH users can navigate seamlessly without Alt/Ctrl chords.
+ * Compute clickable/tappable footer buttons for mobile/portrait terminals and fullscreen PTY mode
+ * so users can always switch between AGY CC and AGY prompt cleanly without Alt/Ctrl chords.
+ * Never hidden by transient `statusMessage` toasts!
  */
 export function computeFooterButtons(state: {
   layout: LayoutMetrics;
@@ -1096,14 +1119,18 @@ export function computeFooterButtons(state: {
   activeSessionId: string | null;
   showArchived: boolean;
   archivedCount: number;
-  statusMessage: string;
+  statusMessage?: string;
 }): FooterButton[] {
-  if (state.statusMessage) return [];
   const { layout, focus } = state;
   const defs: Array<{ action: FooterButtonAction; label: string; accent?: string }> = [];
 
   if (focus === "help" && (layout.mode === "pty-only" || layout.isNarrow)) {
     defs.push({ action: "toggle-help", label: "[✕ Close]", accent: `${BOLD}${FG_CYAN}` });
+  } else if (focus === "new-session" && layout.isNarrow) {
+    defs.push({ action: "close-overlay", label: "[◀ Back]", accent: `${BOLD}${FG_CYAN}` });
+  } else if (focus === "filter" && layout.isNarrow) {
+    defs.push({ action: "confirm-filter", label: "[✓ Done]", accent: `${BOLD}${FG_GREEN}` });
+    defs.push({ action: "clear-filter", label: "[✕ Clear]", accent: FG_YELLOW });
   } else if (focus === "pty" && (layout.mode === "pty-only" || layout.isNarrow)) {
     defs.push({ action: "open-sidebar", label: "[◀ CC]", accent: `${BOLD}${FG_CYAN}` });
     defs.push({ action: "quick-prev", label: "[▲]", accent: FG_TEXT });
@@ -1182,9 +1209,11 @@ function buildFooterLine(state: RenderState): string {
         ? `[+${activePty.scrollOffset}] `
         : "";
     const rightAvail = Math.max(0, w - leftCols);
-    const rightText = truncateDisplay(scrollTag + rawRight.trim(), Math.max(0, rightAvail - 1));
+    const rightSource = statusMessage ? statusMessage : scrollTag + rawRight.trim();
+    const rightText = truncateDisplay(rightSource, Math.max(0, rightAvail - 1));
     const rightStr = rightAvail > 0 ? padLeftDisplay(rightText, rightAvail - 1) + " " : "";
-    return `${BG_FOOTER}${leftAnsi}${FG_MUTED}${rightStr}${RST}`;
+    const rightColor = statusMessage ? FG_CYAN : FG_MUTED;
+    return `${BG_FOOTER}${leftAnsi}${rightColor}${rightStr}${RST}`;
   }
 
   let left = "";
