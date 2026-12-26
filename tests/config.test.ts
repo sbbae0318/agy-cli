@@ -102,6 +102,7 @@ describe("CLI args and user config", () => {
     }
     expect(HELP_TEXT).toContain("--starred");
     expect(HELP_TEXT).toContain("s Star");
+    expect(HELP_TEXT).toContain("Shift+D Hide");
     expect(HELP_TEXT).toContain("F1 / Alt+?");
     expect(HELP_TEXT).toContain("? Help");
   });

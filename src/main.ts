@@ -170,7 +170,7 @@ Keybindings:
   Alt+- / Alt+=             Shrink / widen left CC sidebar (or drag │ divider with mouse)
   Shift+PgUp / PgDn         Scroll right-pane PTY scrollback history
   Alt+Q / q                 Detach cleanly (keeps live sessions running in background daemon)
-  Sidebar: ↑↓/jk Move · Enter/Tab Open · s Star · S Starred · ? Help · d Hide · u Undo · h Hid · g Group · Shift+↑↓/JK Reorder · n New · x Stop
+  Sidebar: ↑↓/jk Move · Enter/Tab Open · s Star · S Starred · ? Help · Shift+D Hide · u Undo · h Hid · g Group · Shift+↑↓/JK Reorder · n New · x Stop
   Mobile (<72 cols): Tap session to open fullscreen · Tap [◀ CC] [▲] [▼] [+] [?] on bottom bar
 `;
 
