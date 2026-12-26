@@ -667,7 +667,7 @@ function buildRightWelcomeLines(state: RenderState): string[] {
   card.push(`${FG_CYAN}Alt+N${RST} / ${FG_CYAN}n${RST}      New session in any project or directory`);
   card.push(`${FG_CYAN}g${RST} / ${FG_CYAN}Shift+↑↓${RST}   Group by project (fixed order; ${FG_CYAN}K/J${RST} or ${FG_CYAN}Shift+↑↓${RST} reorders)`);
   card.push(`${FG_GOLD}s${RST} / ${FG_GOLD}S${RST}          Star/important session (pins to top) · Filter starred only`);
-  card.push(`${FG_CYAN}Shift+D${RST}/${FG_CYAN}u${RST}/${FG_CYAN}h${RST}    Hide/Archive session · Undo · View hidden`);
+  card.push(`${FG_CYAN}Del${RST} / ${FG_CYAN}u${RST} / ${FG_CYAN}h${RST}     Hide/Archive session · Undo · View hidden`);
   card.push(`${FG_CYAN}Ctrl+\\${RST} / ${FG_CYAN}[]${RST}    Toggle fullscreen PTY · Resize sidebar (or drag │)`);
   card.push(`${FG_MAGENTA}?${RST} / ${FG_CYAN}F1${RST}         Help — status icons & all keybindings`);
 
@@ -956,7 +956,7 @@ const HELP_ENTRIES: HelpEntry[] = [
   { kind: "key", keys: "Shift+↑↓ / K J / { }", desc: "Move project group up / down (Grouped mode)" },
   { kind: "key", keys: "n", desc: "Start new session (Tab complete/drill, Ctrl+W up)" },
   { kind: "key", keys: "s / S", desc: "Star/unstar important session (pins to top) / Starred view" },
-  { kind: "key", keys: "Shift+D / Delete", desc: "Hide/archive session (in Hidden view: restore)" },
+  { kind: "key", keys: "Delete", desc: "Hide/archive session (in Hidden view: restore)" },
   { kind: "key", keys: "u / h", desc: "Undo last hide / Toggle Hidden sessions ([HID])" },
   { kind: "key", keys: "x", desc: "Stop running PTY for selected session (keeps history)" },
   { kind: "key", keys: "[ ] / = 0", desc: "Shrink / widen sidebar / reset to default width" },
@@ -1203,15 +1203,15 @@ function buildFooterLine(state: RenderState): string {
   } else if (focus === "help") {
     left = " HELP | ↑↓/jk Scroll | PgUp/PgDn Page | ? / F1 / Esc / q Close";
   } else if (state.showArchived) {
-    left = " HIDDEN VIEW | ↑↓ Move | Enter Open | Shift+D/u Restore | / Filter | h/Esc Back | ? Help";
+    left = " HIDDEN VIEW | ↑↓ Move | Enter Open | Del/u Restore | / Filter | h/Esc Back | ? Help";
   } else if (state.showStarredOnly) {
     left = " ★ STARRED | ↑↓ Move | Enter Open | s Unstar | g Group | / Filter | S/Esc Back | ? Help";
   } else if (state.groupMode === "grouped") {
-    left = " ↑↓ Move | Enter Open | s Star | Shift+↑↓ Reorder | D Hide | g Flat | n New | ? Help | q Detach";
+    left = " ↑↓ Move | Enter Open | s Star | Shift+↑↓ Reorder | Del Hide | g Flat | n New | ? Help";
   } else {
     const starTag = (state.starredCount ?? 0) > 0 ? `S ★(${state.starredCount})` : "S ★";
     const hidTag = state.archivedCount > 0 ? `h Hid(${state.archivedCount})` : "h Hid";
-    left = ` ↑↓ Move | Enter Open | s Star | ${starTag} | D Hide | ${hidTag} | / Filter | g Group | ? Help`;
+    left = ` ↑↓ Move | Enter Open | s Star | ${starTag} | Del Hide | ${hidTag} | / Filter | g Group | ? Help`;
   }
 
   const maxRightW = Math.max(0, Math.floor(w * 0.45));

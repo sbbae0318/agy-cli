@@ -469,7 +469,7 @@ export const WEB_UI_HTML = `<!doctype html>
           <div class="help-item"><span class="help-key">↑↓ / jk / Enter</span><span class="help-desc">Navigate and open session (or toggle project group)</span></div>
           <div class="help-item"><span class="help-key">/ · g · Shift+↑↓</span><span class="help-desc">Filter · Flat/Grouped · Reorder project group</span></div>
           <div class="help-item"><span class="help-key">s · S</span><span class="help-desc">Star/unstar important session · Filter starred only</span></div>
-          <div class="help-item"><span class="help-key">Shift+D · u · h · x</span><span class="help-desc">Hide · Undo · Hidden view · Stop running PTY</span></div>
+          <div class="help-item"><span class="help-key">Delete · u · h · x</span><span class="help-desc">Hide · Undo · Hidden view · Stop running PTY</span></div>
           <div class="help-item"><span class="help-key">agy-cc help</span><span class="help-desc">Print status icons, keybindings &amp; CLI options in terminal</span></div>
         </div>
       </div>

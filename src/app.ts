@@ -1030,14 +1030,6 @@ export class CommandCenterApp {
       this.toggleStarSelectedSession();
     } else if (ch === "S") {
       this.toggleStarredOnlyView();
-    } else if (ch === "D") {
-      this.archiveOrRestoreSelectedSession();
-    } else if (ch === "d") {
-      this.flashStatus(
-        this.showArchived
-          ? "Use Shift+D / u / Delete to restore session"
-          : "Use Shift+D (or Delete) to hide session"
-      );
     } else if (ch === "u") {
       if (this.showArchived) {
         this.archiveOrRestoreSelectedSession();
@@ -2208,7 +2200,7 @@ export class CommandCenterApp {
       const cnt = this.getArchivedCount();
       this.flashStatus(
         cnt > 0
-          ? `Hidden sessions (${cnt}) — Shift+D/u restore · Enter open · h/Esc back`
+          ? `Hidden sessions (${cnt}) — Del/u restore · Enter open · h/Esc back`
           : "No hidden sessions (press h or Esc to return)"
       );
     } else {

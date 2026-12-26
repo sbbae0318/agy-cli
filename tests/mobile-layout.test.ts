@@ -418,7 +418,7 @@ describe("Stage 1: mobile responsive layout & HTML terminal renderer", () => {
     const desktopBottom = captureHelp(120, 24, "split", maxScroll);
     const bottomText = desktopBottom.join("\n");
     expect(bottomText).toContain("s / S");
-    expect(bottomText).toContain("Shift+D / Delete");
+    expect(bottomText).toContain("Delete");
     expect(bottomText).toContain("CLI COMMANDS");
     expect(bottomText).toContain("agy-cc help");
     for (const r of desktopBottom) {

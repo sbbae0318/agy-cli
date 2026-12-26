@@ -54,10 +54,10 @@ A **PTY-embedded Command Center TUI** for Google Antigravity CLI (`agy`) — bro
   - Starred sessions display a gold **`★`** badge before their title and automatically pin to the top (globally in Flat mode, and at the top of each project group in Grouped mode without disturbing fixed project order).
   - Press `S` (or `--starred`, or the `★ (N)` tab in Web UI) to filter down to starred sessions only. Persisted in `~/.cache/agy-cc/state.json` and compatible with AGY `annotations/*.pbtxt` `starred:true`.
 - **Standalone catalog discovery**: Reads `~/.gemini/antigravity-cli/conversation_summaries.db`, `annotations/*.pbtxt`, `history.jsonl`, and `~/.cache/agy-statusline/cwd-map.json` directly — works from any normal shell.
-- **Non-destructive session hide/archive (`Shift+D` / `u` / `h`)**: Clean finished sessions out of your Command Center list without deleting conversation history on disk:
-  - Press `Shift+D` (`D`) or `Delete` to hide the selected session (automatically stops any running background PTY; plain `d` is ignored to prevent accidental hides).
+- **Non-destructive session hide/archive (`Delete` / `u` / `h`)**: Clean finished sessions out of your Command Center list without deleting conversation history on disk:
+  - Press `Delete` to hide the selected session (automatically stops any running background PTY).
   - Press `u` to undo and immediately restore the most recently hidden session.
-  - Press `h` to switch to the **Hidden view (`[HID]`)**, browse or reopen archived sessions anytime, or press `Shift+D`/`u`/`Delete` to restore them back to the active list. Hidden IDs persist safely in `~/.cache/agy-cc/state.json`.
+  - Press `h` to switch to the **Hidden view (`[HID]`)**, browse or reopen archived sessions anytime, or press `Delete`/`u` to restore them back to the active list. Hidden IDs persist safely in `~/.cache/agy-cc/state.json`.
 - **New session launcher (`n`, `Alt+N`, or `[+]` button)**: Start a brand-new `agy` session from **any project or arbitrary filesystem path**:
   - Fuzzy-filter known workspaces (selected session dir, `cwd`, recently launched custom dirs, existing AGY projects, `trustedWorkspaces`, `~`).
   - Type any absolute, tilde, or relative path (`/tmp`, `~/work/app`, `./sub`, `../other`) with live filesystem directory browsing, **shell-style `Tab` completion & subfolder drill-down**, and `Ctrl+W` / `Alt+Backspace` to step up a directory.
@@ -174,7 +174,7 @@ When `dangerouslySkipPermissions` is enabled, the bottom status bar shows `[skip
 | `n` | Launch a new `agy` session in a chosen directory |
 | `s` | Star / unstar selected session as important (gold `★`, pins to top) |
 | `S` | Toggle Starred-only view (`[STR]`) |
-| `Shift+D` / `Delete` | Hide/archive selected session from CC list (stops PTY if running; data stays on disk; plain `d` ignored to prevent accidents). In Hidden view, restores it |
+| `Delete` | Hide/archive selected session from CC list (stops PTY if running; data stays on disk). In Hidden view, restores it |
 | `u` | Undo last hide (or restore selected session in Hidden view) |
 | `h` | Toggle Hidden/Archived sessions view (`[HID]`) |
 | `x` | Stop running background PTY for the selected session (keeps session in list) |
