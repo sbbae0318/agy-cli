@@ -600,4 +600,104 @@ describe("store parsers", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test("persists starred/unstarred state, pins starred sessions to top, and supports onlyStarred filter", () => {
+    const root = mkdtempSync(join(tmpdir(), "agy-cc-starred-"));
+    try {
+      const agyDir = join(root, "agy");
+      const annDir = join(agyDir, "annotations");
+      const fakeHome = join(root, "home");
+      mkdirSync(annDir, { recursive: true });
+      mkdirSync(fakeHome, { recursive: true });
+
+      const db = new Database(join(agyDir, "conversation_summaries.db"));
+      db.exec(`
+        CREATE TABLE conversation_summaries (
+          conversation_id text PRIMARY KEY,
+          title text,
+          preview text,
+          step_count integer,
+          last_modified_time datetime,
+          workspace_uris text,
+          status text,
+          parent_conversation_id text,
+          nesting_depth integer,
+          not_fully_idle numeric
+        );
+      `);
+      const ins = db.query(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      ins.run("sess-newest", "Newest Plain", "p", 4, "2026-12-26 10:00:00+00:00", '["file:///home/user/project/alpha"]', "CASCADE_RUN_STATUS_IDLE", "", 0, 0);
+      ins.run("sess-old-star", "Old Important", "p", 4, "2026-12-20 10:00:00+00:00", '["file:///home/user/project/alpha"]', "CASCADE_RUN_STATUS_IDLE", "", 0, 0);
+      ins.run("sess-ann-star", "Annotation Starred", "p", 4, "2026-12-22 10:00:00+00:00", '["file:///home/user/project/beta"]', "CASCADE_RUN_STATUS_IDLE", "", 0, 0);
+      ins.run("sess-pinned", "Pinned Top", "p", 4, "2026-12-19 10:00:00+00:00", '["file:///home/user/project/beta"]', "CASCADE_RUN_STATUS_IDLE", "", 0, 0);
+      db.close();
+
+      writeFileSync(join(annDir, "sess-ann-star.pbtxt"), 'title:"Annotation Starred" starred:true\n');
+      writeFileSync(join(annDir, "sess-pinned.pbtxt"), 'title:"Pinned Top" pinned:true\n');
+
+      // Persist starredIds + unstarredIds round-trip
+      const stateFile = join(root, "state.json");
+      saveUiState(stateFile, {
+        readTimes: {},
+        starredIds: ["sess-old-star", "sess-old-star"],
+        unstarredIds: ["sess-ann-star"],
+      });
+      const loaded = loadUiState(stateFile);
+      expect(loaded.starredIds).toEqual(["sess-old-star"]);
+      expect(loaded.unstarredIds).toEqual(["sess-ann-star"]);
+
+      // Load catalog: sess-pinned (pinned) > sess-old-star (starred) > sess-newest (newer) > sess-ann-star (unstarred override)
+      const all = loadSessionCatalog({
+        agyDataDir: agyDir,
+        cwdMapPath: join(root, "no-cwd.json"),
+        starredIds: loaded.starredIds,
+        unstarredIds: loaded.unstarredIds,
+        homeDir: fakeHome,
+      });
+      expect(all.map((s) => s.id)).toEqual([
+        "sess-pinned",
+        "sess-old-star",
+        "sess-newest",
+        "sess-ann-star",
+      ]);
+      expect(all.find((s) => s.id === "sess-old-star")?.starred).toBe(true);
+      expect(all.find((s) => s.id === "sess-ann-star")?.starred).toBe(false);
+
+      // Grouped mode keeps fixed project order (alpha before beta) while pinning starred inside alpha
+      const grouped = buildSidebarItems(all, "grouped", new Set());
+      expect(grouped.filter((i) => i.kind === "group-header").map((i) => i.groupName)).toEqual([
+        "alpha",
+        "beta",
+      ]);
+      const alphaIds = grouped
+        .filter((i) => i.kind === "session" && i.session!.folder === "alpha")
+        .map((i) => i.session!.id);
+      expect(alphaIds).toEqual(["sess-old-star", "sess-newest"]);
+
+      // Flat buildSidebarItems re-sorts dynamically after an in-memory star toggle
+      const flipped = all.map((s) =>
+        s.id === "sess-newest" ? { ...s, starred: true } : s
+      );
+      const flatAfter = buildSidebarItems(flipped, "flat", new Set());
+      expect(flatAfter.map((i) => i.session!.id)).toEqual([
+        "sess-pinned",
+        "sess-newest",
+        "sess-old-star",
+        "sess-ann-star",
+      ]);
+
+      // onlyStarred returns only starred sessions
+      const starredOnly = loadSessionCatalog({
+        agyDataDir: agyDir,
+        cwdMapPath: join(root, "no-cwd.json"),
+        starredIds: loaded.starredIds,
+        unstarredIds: loaded.unstarredIds,
+        onlyStarred: true,
+        homeDir: fakeHome,
+      });
+      expect(starredOnly.map((s) => s.id)).toEqual(["sess-old-star"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

@@ -83,6 +83,8 @@ export class AgyDaemon {
 
   private uiState: UiState;
   private archivedSet: Set<string>;
+  private starredSet: Set<string>;
+  private unstarredSet: Set<string>;
   private stateSaveTimer: ReturnType<typeof setTimeout> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private idleExitTimer: ReturnType<typeof setTimeout> | null = null;
@@ -100,6 +102,8 @@ export class AgyDaemon {
     this.ptyStateDir = defaultPtyStateDir(opts.socketPath);
     this.uiState = loadUiState(opts.statePath);
     this.archivedSet = new Set(this.uiState.archivedIds ?? []);
+    this.starredSet = new Set(this.uiState.starredIds ?? []);
+    this.unstarredSet = new Set(this.uiState.unstarredIds ?? []);
   }
 
   async start(): Promise<void> {
@@ -446,6 +450,8 @@ export class AgyDaemon {
       cwdMapPath: this.opts.cwdMapPath,
       readTimes: this.uiState.readTimes,
       archivedIds: this.archivedSet,
+      starredIds: this.starredSet,
+      unstarredIds: this.unstarredSet,
       includeArchived: true,
       includeSubagents: true,
     });
@@ -593,7 +599,7 @@ export class AgyDaemon {
         this.lastPtyRunState.set(m.to, `${m.pty.runState}:${m.pty.blockedKind}`);
         rebound.set(m.from, m.to);
 
-        // If promoting a temp new-session-*, clean up temp metadata & transfer read timestamp
+        // If promoting a temp new-session-*, clean up temp metadata & transfer read/star state
         const tempRec = this.tempSessions.find((t) => t.id === m.from);
         if (tempRec) {
           const match = this.catalog.find((c) => c.id === m.to);
@@ -601,6 +607,14 @@ export class AgyDaemon {
             const readAt = Math.max(match.lastReadAtMs, tempRec.lastReadAtMs);
             match.lastReadAtMs = readAt;
             this.uiState.readTimes[match.id] = readAt;
+            this.scheduleStateSave();
+          }
+          if (tempRec.starred) {
+            this.starredSet.add(m.to);
+            this.unstarredSet.delete(m.to);
+            this.uiState.starredIds = Array.from(this.starredSet);
+            this.uiState.unstarredIds = Array.from(this.unstarredSet);
+            if (match) match.starred = true;
             this.scheduleStateSave();
           }
           this.tempSessionMeta.delete(m.from);
@@ -691,6 +705,14 @@ export class AgyDaemon {
         const readAt = Math.max(match.lastReadAtMs, temp.lastReadAtMs);
         match.lastReadAtMs = readAt;
         this.uiState.readTimes[match.id] = readAt;
+        this.scheduleStateSave();
+      }
+      if (temp.starred) {
+        this.starredSet.add(match.id);
+        this.unstarredSet.delete(match.id);
+        this.uiState.starredIds = Array.from(this.starredSet);
+        this.uiState.unstarredIds = Array.from(this.unstarredSet);
+        match.starred = true;
         this.scheduleStateSave();
       }
       this.tempSessionMeta.delete(temp.id);
@@ -893,6 +915,32 @@ export class AgyDaemon {
     this.scheduleStateSave();
     this.broadcastState();
     return { ok: true, title: rec?.title ?? sessionId.slice(0, 8) };
+  }
+
+  setSessionStarred(
+    sessionId: string,
+    starred: boolean
+  ): { ok: boolean; starred: boolean; title: string } {
+    const rec =
+      this.tempSessions.find((s) => s.id === sessionId) ??
+      this.catalog.find((s) => s.id === sessionId);
+    if (!rec) return { ok: false, starred: false, title: "" };
+
+    rec.starred = starred;
+    if (!rec.isNewTemp) {
+      if (starred) {
+        this.starredSet.add(sessionId);
+        this.unstarredSet.delete(sessionId);
+      } else {
+        this.starredSet.delete(sessionId);
+        this.unstarredSet.add(sessionId);
+      }
+      this.uiState.starredIds = Array.from(this.starredSet);
+      this.uiState.unstarredIds = Array.from(this.unstarredSet);
+      this.scheduleStateSave();
+    }
+    this.broadcastState();
+    return { ok: true, starred, title: rec.title };
   }
 
   markSessionRead(sessionId: string, broadcast = true): void {
@@ -1196,6 +1244,10 @@ export class AgyDaemon {
 
       case "unarchive-session":
         this.unarchiveSession(msg.sessionId);
+        return;
+
+      case "set-starred":
+        this.setSessionStarred(msg.sessionId, Boolean(msg.starred));
         return;
 
       case "mark-read":

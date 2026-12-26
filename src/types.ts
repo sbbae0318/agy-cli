@@ -111,6 +111,7 @@ export interface AppOptions {
   sidebarWidth: number;
   showAll: boolean;
   showArchived?: boolean;
+  showStarredOnly?: boolean;
   pollIntervalMs: number;
   openPrefix?: string;
   newSessionDir?: string;

@@ -127,13 +127,14 @@ done
       expect(setCookie).toContain("agy_cc_token=test-secret-token");
       expect(setCookie.toLowerCase()).toContain("httponly");
 
-      // Authenticated GET / serves SPA HTML (including Help modal & valid inline JS)
+      // Authenticated GET / serves SPA HTML (including Help modal, Starred filter & valid inline JS)
       const cookieHeader = setCookie.split(";")[0]!;
       const pageRes = await fetch(`${base}/`, { headers: { Cookie: cookieHeader } });
       expect(pageRes.status).toBe(200);
       const html = await pageRes.text();
       expect(html).toContain("AGY Command Center");
       expect(html).toContain('id="help-modal"');
+      expect(html).toContain('id="tab-starred"');
       expect(html).toContain("Status Icons");
       const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
       expect(scriptMatch).not.toBeNull();
@@ -169,6 +170,20 @@ done
         | undefined;
       expect(frameMsg).toBeDefined();
       expect(frameMsg!.rowsHtml.join("\n")).toContain("GOT:before-detach");
+
+      // Star the live session over WebSocket and verify broadcast state reflects starred: true
+      ws.send(JSON.stringify({ type: "set-starred", sessionId: "new-session-1", starred: true }));
+      for (let i = 0; i < 20; i++) {
+        await sleep(30);
+        const latestState = [...wsMessages].reverse().find((m) => m.type === "state") as
+          | { tempSessions?: Array<{ id: string; starred?: boolean }> }
+          | undefined;
+        if (latestState?.tempSessions?.find((s) => s.id === "new-session-1")?.starred) break;
+      }
+      const starredState = [...wsMessages].reverse().find((m) => m.type === "state") as
+        | { tempSessions?: Array<{ id: string; starred?: boolean }> }
+        | undefined;
+      expect(starredState?.tempSessions?.find((s) => s.id === "new-session-1")?.starred).toBe(true);
 
       // Send Korean + ASCII input over WebSocket and verify live frame-diff update
       ws.send(JSON.stringify({ type: "input", sessionId: "new-session-1", data: "웹안녕\r" }));

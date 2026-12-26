@@ -408,14 +408,16 @@ describe("Stage 1: mobile responsive layout & HTML terminal renderer", () => {
       expect(displayWidth(r)).toBe(120);
     }
 
-    // Scrolled to bottom — shows Sidebar Keybindings & CLI Commands
+    // Scrolled to bottom — shows Sidebar items (incl. s / S) & CLI Commands
     const desktopLayout = computeLayout(120, 24, "split", 52, "help");
     const metrics = computeHelpMetrics(desktopLayout);
     const maxScroll = Math.max(0, getHelpTotalLines() - metrics.bodyVisibleRows);
     expect(maxScroll).toBeGreaterThan(0);
+    const desktopMid = captureHelp(120, 24, "split", Math.max(0, maxScroll - 2));
+    expect(desktopMid.join("\n")).toContain("SIDEBAR KEYBINDINGS");
     const desktopBottom = captureHelp(120, 24, "split", maxScroll);
     const bottomText = desktopBottom.join("\n");
-    expect(bottomText).toContain("SIDEBAR KEYBINDINGS");
+    expect(bottomText).toContain("s / S");
     expect(bottomText).toContain("CLI COMMANDS");
     expect(bottomText).toContain("agy-cc help");
     for (const r of desktopBottom) {
@@ -434,5 +436,107 @@ describe("Stage 1: mobile responsive layout & HTML terminal renderer", () => {
         expect(displayWidth(r)).toBe(cols);
       }
     }
+  });
+
+  test("ScreenRenderer renders starred gold ★ prefix and [STR] starred-only mode with exact widths", () => {
+    const now = Date.now();
+    const starredSess: SessionRecord = {
+      id: "s-star",
+      rawTitle: "Critical Prod Fix",
+      title: "Critical Prod Fix",
+      preview: "",
+      cwd: "/tmp/api",
+      folder: "api",
+      updatedAtMs: now,
+      lastReplyAtMs: now,
+      lastReadAtMs: now,
+      stepCount: 3,
+      pinned: false,
+      archived: false,
+      starred: true,
+      markedUnread: false,
+      dbStatus: "CASCADE_RUN_STATUS_IDLE",
+      notFullyIdle: false,
+      activeSubagentCount: 0,
+      isInteractive: true,
+    };
+
+    const renderWith = (
+      cols: number,
+      mode: "flat" | "grouped",
+      showStarredOnly: boolean
+    ): string[] => {
+      const renderer = new ScreenRenderer();
+      const layout = computeLayout(cols, 16, "split", 52, "sidebar");
+      const items = buildSidebarItems([starredSess], mode, new Set());
+      let raw = "";
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = ((chunk: string | Uint8Array) => {
+        raw += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+        return true;
+      }) as typeof process.stdout.write;
+      try {
+        renderer.render({
+          layout,
+          focus: "sidebar",
+          groupMode: mode,
+          items,
+          selectedIndex: mode === "grouped" ? 1 : 0,
+          scrollTop: 0,
+          activeSessionId: null,
+          activePty: null,
+          livePtys: new Map(),
+          filterQuery: "",
+          showAll: false,
+          showArchived: false,
+          archivedCount: 0,
+          showStarredOnly,
+          starredCount: 1,
+          skipPermissions: false,
+          draggingDivider: false,
+          statusMessage: "",
+          spinnerFrame: 0,
+          newSessionCandidates: [],
+          newSessionIndex: 0,
+          newSessionScrollTop: 0,
+          newSessionQuery: "",
+          newSessionCursor: 0,
+          newSessionStatusHint: "",
+        });
+      } finally {
+        process.stdout.write = origWrite;
+      }
+      const stripped = raw.replace(/\x1b\[\?2026[hl]|\x1b\[\?25[hl]/g, "");
+      return stripped
+        .split(/\x1b\[\d+;1H/)
+        .filter((p) => p.length > 0)
+        .map((p) => stripAnsi(p));
+    };
+
+    const flatRows = renderWith(120, "flat", true);
+    expect(flatRows[0]).toContain("[STR]");
+    expect(flatRows[1]).toContain("★ STARRED (1)");
+    expect(flatRows[2]).toContain("★ Critical Prod Fix");
+    expect(flatRows.join("\n")).toContain("Title   : ★ Critical Prod Fix");
+    for (const r of flatRows) expect(displayWidth(r)).toBe(120);
+
+    const groupedRows = renderWith(120, "grouped", false);
+    expect(groupedRows[3]).toContain("★ Critical Prod Fix");
+    for (const r of groupedRows) expect(displayWidth(r)).toBe(120);
+
+    const mobileRows = renderWith(32, "flat", true);
+    expect(mobileRows[0]).toContain("[STR]");
+    expect(mobileRows[2]).toContain("★ ");
+    for (const r of mobileRows) expect(displayWidth(r)).toBe(32);
+
+    const mobileBtns = computeFooterButtons({
+      layout: computeLayout(48, 24, "list-only", 52, "sidebar"),
+      focus: "sidebar",
+      activeSessionId: "s-star",
+      showArchived: false,
+      archivedCount: 0,
+      statusMessage: "",
+    });
+    expect(mobileBtns.map((b) => b.action)).toContain("toggle-star");
   });
 });

@@ -69,9 +69,18 @@ describe("CLI args and user config", () => {
     }
   });
 
-  test("supports CLI --dangerously-skip-permissions, --new, --archived, and -- passthrough", () => {
+  test("supports CLI --dangerously-skip-permissions, --new, --archived, --starred, and -- passthrough", () => {
     const parsed = parseCliArgs(
-      [SKIP_PERMISSIONS_FLAG, "--new", "~/workspace/demo", "--archived", "--", "--effort", "high"],
+      [
+        SKIP_PERMISSIONS_FLAG,
+        "--new",
+        "~/workspace/demo",
+        "--archived",
+        "--starred",
+        "--",
+        "--effort",
+        "high",
+      ],
       "/tmp/nonexistent-agy-cc-config.json"
     );
     expect("help" in parsed).toBe(false);
@@ -79,6 +88,7 @@ describe("CLI args and user config", () => {
     expect(parsed.agyArgs).toEqual([SKIP_PERMISSIONS_FLAG, "--effort", "high"]);
     expect(parsed.newSessionDir).toBe("~/workspace/demo");
     expect(parsed.showArchived).toBe(true);
+    expect(parsed.showStarredOnly).toBe(true);
   });
 
   test("supports 'agy-cc help', '-h', and '--help' with status icons and keybindings", () => {
@@ -90,6 +100,8 @@ describe("CLI args and user config", () => {
     for (const glyph of ["?", "!", "◐", "★", "●", "•", "·", "○", "✕", "*"]) {
       expect(HELP_TEXT).toContain(glyph);
     }
+    expect(HELP_TEXT).toContain("--starred");
+    expect(HELP_TEXT).toContain("s Star");
     expect(HELP_TEXT).toContain("F1 / Alt+?");
     expect(HELP_TEXT).toContain("? Help");
   });

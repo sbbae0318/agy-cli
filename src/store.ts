@@ -29,6 +29,8 @@ export interface UiState {
   readTimes: Record<string, number>;
   recentDirs?: string[];
   archivedIds?: string[];
+  starredIds?: string[];
+  unstarredIds?: string[];
   projectOrder?: string[];
 }
 
@@ -344,6 +346,20 @@ export function loadUiState(statePath: string): UiState {
           )
         )
       : undefined;
+    const starredIds = Array.isArray(raw.starredIds)
+      ? Array.from(
+          new Set(
+            raw.starredIds.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          )
+        )
+      : undefined;
+    const unstarredIds = Array.isArray(raw.unstarredIds)
+      ? Array.from(
+          new Set(
+            raw.unstarredIds.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+          )
+        )
+      : undefined;
     const projectOrder = Array.isArray(raw.projectOrder)
       ? Array.from(
           new Set(
@@ -351,7 +367,15 @@ export function loadUiState(statePath: string): UiState {
           )
         )
       : undefined;
-    return { sidebarWidth, readTimes, recentDirs, archivedIds, projectOrder };
+    return {
+      sidebarWidth,
+      readTimes,
+      recentDirs,
+      archivedIds,
+      starredIds,
+      unstarredIds,
+      projectOrder,
+    };
   } catch {
     return { readTimes: {} };
   }
@@ -459,8 +483,11 @@ export interface LoadCatalogOptions {
   cwdMapPath?: string;
   readTimes?: Record<string, number>;
   archivedIds?: Iterable<string>;
+  starredIds?: Iterable<string>;
+  unstarredIds?: Iterable<string>;
   includeArchived?: boolean;
   onlyArchived?: boolean;
+  onlyStarred?: boolean;
   includeSubagents?: boolean;
   homeDir?: string;
 }
@@ -746,6 +773,8 @@ export function loadSessionCatalog(opts: LoadCatalogOptions = {}): SessionRecord
   );
   const cwdMap = loadCwdMap(cwdMapPath);
   const archivedSet = new Set<string>(opts.archivedIds ?? []);
+  const starredSet = new Set<string>(opts.starredIds ?? []);
+  const unstarredSet = new Set<string>(opts.unstarredIds ?? []);
 
   // Build lookup of known folderLabel -> real path from settings.json + history + cwdMap
   const knownFolderPaths = new Map<string, string>();
@@ -937,6 +966,9 @@ export function loadSessionCatalog(opts: LoadCatalogOptions = {}): SessionRecord
     } else if (!opts.includeArchived && isArchived) {
       continue;
     }
+    const isStarred =
+      starredSet.has(id) || (Boolean(ann?.starred) && !unstarredSet.has(id));
+    if (opts.onlyStarred && !isStarred) continue;
 
     const { prefixFolder, cleanTitle } = splitPrefixedTitle(rawTitleCandidate);
 
@@ -1003,7 +1035,7 @@ export function loadSessionCatalog(opts: LoadCatalogOptions = {}): SessionRecord
       stepCount: row.step_count ?? 0,
       pinned: ann?.pinned ?? false,
       archived: isArchived,
-      starred: ann?.starred ?? false,
+      starred: isStarred,
       markedUnread: ann?.markedUnread ?? false,
       dbStatus: row.status ?? "",
       notFullyIdle: !Boolean(row.killed) && Boolean(row.not_fully_idle),
@@ -1015,13 +1047,21 @@ export function loadSessionCatalog(opts: LoadCatalogOptions = {}): SessionRecord
     });
   }
 
-  // Sort: Pinned first, then most recent reply/activity descending (never scrambled by mere reads)
-  records.sort((a, b) => {
-    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-    return Math.max(b.lastReplyAtMs, b.updatedAtMs) - Math.max(a.lastReplyAtMs, a.updatedAtMs);
-  });
+  // Sort: Pinned first, then Starred, then most recent reply/activity descending (never scrambled by mere reads)
+  records.sort(compareSessionsByPriority);
 
   return records;
+}
+
+/**
+ * Shared session ordering comparator:
+ * unsaved new temp sessions -> pinned -> starred (important) -> newest reply/activity.
+ */
+export function compareSessionsByPriority(a: SessionRecord, b: SessionRecord): number {
+  if (Boolean(a.isNewTemp) !== Boolean(b.isNewTemp)) return a.isNewTemp ? -1 : 1;
+  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+  if (a.starred !== b.starred) return a.starred ? -1 : 1;
+  return Math.max(b.lastReplyAtMs, b.updatedAtMs) - Math.max(a.lastReplyAtMs, a.updatedAtMs);
 }
 
 /**
@@ -1143,7 +1183,8 @@ export function buildSidebarItems(
   projectOrder?: readonly string[]
 ): SidebarItem[] {
   if (groupMode === "flat") {
-    return sessions.map((session) => ({ kind: "session", session }));
+    const sorted = [...sessions].sort(compareSessionsByPriority);
+    return sorted.map((session) => ({ kind: "session", session }));
   }
 
   // Group by folder
@@ -1158,13 +1199,9 @@ export function buildSidebarItems(
     list.push(s);
   }
 
-  // Policy: sort sessions *within* each project by pinned + completion/reply recency
+  // Policy: sort sessions *within* each project by new temp + pinned + starred + completion/reply recency
   for (const list of groups.values()) {
-    list.sort((a, b) => {
-      if (a.isNewTemp !== b.isNewTemp) return a.isNewTemp ? -1 : 1;
-      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-      return Math.max(b.lastReplyAtMs, b.updatedAtMs) - Math.max(a.lastReplyAtMs, a.updatedAtMs);
-    });
+    list.sort(compareSessionsByPriority);
   }
 
   // Policy: project order itself is FIXED / manually ordered, never jumping on reply time

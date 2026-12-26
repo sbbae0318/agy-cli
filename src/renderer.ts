@@ -37,6 +37,7 @@ const FG_DIM = "\x1b[38;2;88;96;105m";
 const FG_CYAN = "\x1b[38;2;88;166;255m";
 const FG_GREEN = "\x1b[38;2;63;185;80m";
 const FG_YELLOW = "\x1b[38;2;210;153;34m";
+const FG_GOLD = "\x1b[38;2;240;198;64m";
 const FG_RED = "\x1b[38;2;248;81;73m";
 const FG_MAGENTA = "\x1b[38;2;247;120;186m";
 const FG_PURPLE = "\x1b[38;2;188;140;255m";
@@ -180,6 +181,8 @@ export interface RenderState {
   showAll: boolean;
   showArchived: boolean;
   archivedCount: number;
+  showStarredOnly?: boolean;
+  starredCount?: number;
   skipPermissions: boolean;
   daemonConnected?: boolean;
   draggingDivider: boolean;
@@ -361,9 +364,17 @@ function buildSidebarLines(state: RenderState): string[] {
     focus === "sidebar" || focus === "filter"
       ? state.showArchived
         ? `${FG_YELLOW}◆`
-        : `${FG_CYAN}◆`
+        : state.showStarredOnly
+          ? `${FG_GOLD}◆`
+          : `${FG_CYAN}◆`
       : `${FG_DIM}◇`;
-  const modeBadge = state.showArchived ? "HID" : groupMode === "grouped" ? "GRP" : "FLT";
+  const modeBadge = state.showArchived
+    ? "HID"
+    : state.showStarredOnly
+      ? "STR"
+      : groupMode === "grouped"
+        ? "GRP"
+        : "FLT";
   const statTokens: Array<{ plain: string; ansi: string }> = [];
   if (approvalBlockedCount > 0) {
     statTokens.push({ plain: `!${approvalBlockedCount}`, ansi: `${FG_RED}!${approvalBlockedCount}` });
@@ -383,7 +394,11 @@ function buildSidebarLines(state: RenderState): string[] {
   // Width budget: focusDot(1) + headerLeft + rightStatsPlain + " "(1) + "[+]"(3) + " "(1) = w
   const leftBudget = Math.max(4, w - displayWidth(rightStatsPlain) - 6);
   const headerLeftTrim = padRightDisplay(headerLeft, leftBudget);
-  const headerTitleColor = state.showArchived ? FG_YELLOW : FG_WHITE;
+  const headerTitleColor = state.showArchived
+    ? FG_YELLOW
+    : state.showStarredOnly
+      ? FG_GOLD
+      : FG_WHITE;
   const newBtnAnsi =
     focus === "new-session"
       ? `${BG_SEL_FOCUS}${FG_WHITE}[+]${BG_HEADER}`
@@ -408,7 +423,11 @@ function buildSidebarLines(state: RenderState): string[] {
   } else if (groupMode === "flat") {
     const sessCount = items.filter((i) => i.kind === "session").length;
     const titleColW = Math.max(4, w - 2 - folderColW - 3 - rightMetaW);
-    const sessionHdr = state.showArchived ? `HIDDEN (${sessCount})` : "SESSION";
+    const sessionHdr = state.showArchived
+      ? `HIDDEN (${sessCount})`
+      : state.showStarredOnly
+        ? `★ STARRED (${sessCount})`
+        : "SESSION";
     const metaHdr = compactMeta
       ? `   ${padLeftDisplay("REP", 3)}`
       : `   ${padLeftDisplay("REP", 3)} ${padLeftDisplay("RD", 3)}`;
@@ -418,15 +437,29 @@ function buildSidebarLines(state: RenderState): string[] {
       " | " +
       padRightDisplay(sessionHdr, titleColW) +
       metaHdr;
-    lines.push(`${state.showArchived ? FG_YELLOW : FG_DIM}${padRightDisplay(hdr, w)}${RST}`);
+    const colHdrColor = state.showArchived
+      ? FG_YELLOW
+      : state.showStarredOnly
+        ? FG_GOLD
+        : FG_DIM;
+    lines.push(`${colHdrColor}${padRightDisplay(hdr, w)}${RST}`);
   } else {
     const sessCount = viewSessions.length;
-    const leftHdr = state.showArchived ? `  HIDDEN (${sessCount})` : `  PROJECTS (${sessCount})`;
+    const leftHdr = state.showArchived
+      ? `  HIDDEN (${sessCount})`
+      : state.showStarredOnly
+        ? `  ★ STARRED (${sessCount})`
+        : `  PROJECTS (${sessCount})`;
     const rightHdr = compactMeta
       ? `   ${padLeftDisplay("REP", 3)}`
       : `   ${padLeftDisplay("REP", 3)} ${padLeftDisplay("RD", 3)}`;
     const leftW = Math.max(4, w - rightMetaW);
-    lines.push(`${state.showArchived ? FG_YELLOW : FG_DIM}${padRightDisplay(leftHdr, leftW)}${rightHdr}${RST}`);
+    const colHdrColor = state.showArchived
+      ? FG_YELLOW
+      : state.showStarredOnly
+        ? FG_GOLD
+        : FG_DIM;
+    lines.push(`${colHdrColor}${padRightDisplay(leftHdr, leftW)}${rightHdr}${RST}`);
   }
 
   // Body rows
@@ -439,9 +472,11 @@ function buildSidebarLines(state: RenderState): string[] {
       if (rowIdx === 0 && items.length === 0) {
         const emptyMsg = state.showArchived
           ? "  No hidden sessions (h or Esc to return)"
-          : state.filterQuery
-            ? "  No matches (Esc to clear filter)"
-            : "  No sessions (press n to start new)";
+          : state.showStarredOnly
+            ? "  No starred sessions (s to star · S/Esc back)"
+            : state.filterQuery
+              ? "  No matches (Esc to clear filter)"
+              : "  No sessions (press n to start new)";
         lines.push(`${FG_MUTED}${padRightDisplay(emptyMsg, w)}${RST}`);
       } else {
         lines.push(" ".repeat(w));
@@ -531,26 +566,29 @@ function buildSidebarLines(state: RenderState): string[] {
       ? `${glyph.ansi}${selBg} ${repColor}${repStr}${RST}`
       : `${glyph.ansi}${selBg} ${repColor}${repStr}${RST}${selBg} ${rdColor}${rdStr}${RST}`;
 
+    const starW = session.starred ? 2 : 0;
+    const starPrefixAnsi = session.starred ? `${BOLD}${FG_GOLD}★${RST}${selBg} ` : "";
+
     if (groupMode === "flat") {
-      // Exact aligned layout: `* <folder> | <title> <glyph> <REP> [RD]`
+      // Exact aligned layout: `* <folder> | [★ ]<title> <glyph> <REP> [RD]`
       const titleW = Math.max(4, w - 2 - folderColW - 3 - rightMetaW);
       const folderStr = padRightDisplay(session.folder, folderColW, ".");
-      const titleStr = padRightDisplay(displayTitle, titleW);
+      const titleStr = padRightDisplay(displayTitle, Math.max(1, titleW - starW));
 
       const folderColor = isActive ? `${BOLD}${FG_CYAN}` : isSel ? FG_WHITE : FG_MUTED;
       const titleColor = isActive || isSel ? `${BOLD}${FG_WHITE}` : FG_TEXT;
       const sepColor = FG_DIM;
 
       lines.push(
-        `${selBg}${markerAnsi}${selBg} ${folderColor}${folderStr}${sepColor} | ${titleColor}${titleStr} ${metaSuffix}`
+        `${selBg}${markerAnsi}${selBg} ${folderColor}${folderStr}${sepColor} | ${starPrefixAnsi}${titleColor}${titleStr} ${metaSuffix}`
       );
     } else {
-      // Grouped indented row: ` * <title> <glyph> <REP> [RD]`
+      // Grouped indented row: ` * [★ ]<title> <glyph> <REP> [RD]`
       const titleW = Math.max(4, w - 3 - rightMetaW);
-      const titleStr = padRightDisplay(displayTitle, titleW);
+      const titleStr = padRightDisplay(displayTitle, Math.max(1, titleW - starW));
       const titleColor = isActive || isSel ? `${BOLD}${FG_WHITE}` : FG_TEXT;
       lines.push(
-        `${selBg} ${markerAnsi}${selBg} ${titleColor}${titleStr} ${metaSuffix}`
+        `${selBg} ${markerAnsi}${selBg} ${starPrefixAnsi}${titleColor}${titleStr} ${metaSuffix}`
       );
     }
   }
@@ -604,7 +642,10 @@ function buildRightWelcomeLines(state: RenderState): string[] {
             : `${FG_DIM}Idle (detached)${RST}`;
     card.push(`${FG_DIM}Selected Session${RST}`);
     card.push(`${FG_MUTED}Project : ${FG_CYAN}${truncateDisplay(sel.folder, w - 16)}${RST}`);
-    card.push(`${FG_MUTED}Title   : ${BOLD}${FG_WHITE}${truncateDisplay(sel.title, w - 16)}${RST}`);
+    const titlePrefix = sel.starred ? `${BOLD}${FG_GOLD}★ ${RST}` : "";
+    card.push(
+      `${FG_MUTED}Title   : ${titlePrefix}${BOLD}${FG_WHITE}${truncateDisplay(sel.title, w - 16 - (sel.starred ? 2 : 0))}${RST}`
+    );
     card.push(`${FG_MUTED}Status  : ${statusLabel}`);
     card.push(`${FG_MUTED}Path    : ${FG_TEXT}${truncateDisplay(sel.cwd || "(unknown)", w - 16)}${RST}`);
     card.push(
@@ -625,6 +666,7 @@ function buildRightWelcomeLines(state: RenderState): string[] {
   card.push(`${FG_CYAN}Alt+↑ / Alt+↓${RST}  Quick-switch prev/next session from anywhere`);
   card.push(`${FG_CYAN}Alt+N${RST} / ${FG_CYAN}n${RST}      New session in any project or directory`);
   card.push(`${FG_CYAN}g${RST} / ${FG_CYAN}Shift+↑↓${RST}   Group by project (fixed order; ${FG_CYAN}K/J${RST} or ${FG_CYAN}Shift+↑↓${RST} reorders)`);
+  card.push(`${FG_GOLD}s${RST} / ${FG_GOLD}S${RST}          Star/important session (pins to top) · Filter starred only`);
   card.push(`${FG_CYAN}d${RST} / ${FG_CYAN}u${RST} / ${FG_CYAN}h${RST}       Hide/Archive session · Undo · View hidden`);
   card.push(`${FG_CYAN}Ctrl+\\${RST} / ${FG_CYAN}[]${RST}    Toggle fullscreen PTY · Resize sidebar (or drag │)`);
   card.push(`${FG_MAGENTA}?${RST} / ${FG_CYAN}F1${RST}         Help — status icons & all keybindings`);
@@ -892,6 +934,7 @@ const HELP_ENTRIES: HelpEntry[] = [
   { kind: "icon", glyph: "·", color: FG_DIM, desc: "Saved session on disk (detached; opens via agy -r)" },
   { kind: "icon", glyph: "○", color: FG_DIM, desc: "Exited PTY process" },
   { kind: "icon", glyph: "✕", color: `${BOLD}${FG_RED}`, desc: "Error state" },
+  { kind: "icon", glyph: "★", color: `${BOLD}${FG_GOLD}`, desc: "Before title: starred / important session (s toggle, S filter)" },
   { kind: "icon", glyph: "*", color: `${BOLD}${FG_CYAN}`, desc: "Left edge marker: currently open active session" },
   { kind: "icon", glyph: "REP/RD", color: FG_MUTED, desc: "Last agent reply age / last time you viewed session" },
   { kind: "blank" },
@@ -912,6 +955,7 @@ const HELP_ENTRIES: HelpEntry[] = [
   { kind: "key", keys: "g", desc: "Toggle Flat aligned ↔ Grouped by project" },
   { kind: "key", keys: "Shift+↑↓ / K J / { }", desc: "Move project group up / down (Grouped mode)" },
   { kind: "key", keys: "n", desc: "Start new session (Tab complete/drill, Ctrl+W up)" },
+  { kind: "key", keys: "s / S", desc: "Star/unstar important session (pins to top) / Starred view" },
   { kind: "key", keys: "d / Delete", desc: "Hide/archive session (in Hidden view: restore)" },
   { kind: "key", keys: "u / h", desc: "Undo last hide / Toggle Hidden sessions ([HID])" },
   { kind: "key", keys: "x", desc: "Stop running PTY for selected session (keeps history)" },
@@ -1028,6 +1072,7 @@ export type FooterButtonAction =
   | "quick-prev"
   | "quick-next"
   | "new-session"
+  | "toggle-star"
   | "hide-or-restore"
   | "toggle-hidden"
   | "toggle-help";
@@ -1070,6 +1115,7 @@ export function computeFooterButtons(state: {
       defs.push({ action: "open-pty", label: "[▶ PTY]", accent: `${BOLD}${FG_GREEN}` });
     }
     defs.push({ action: "new-session", label: "[+]", accent: FG_CYAN });
+    defs.push({ action: "toggle-star", label: "[★]", accent: FG_GOLD });
     defs.push({
       action: "hide-or-restore",
       label: state.showArchived ? "[Rest]" : "[Hide]",
@@ -1112,7 +1158,13 @@ function buildFooterLine(state: RenderState): string {
 
   const activeRec = state.items.find((i) => i.session?.id === state.activeSessionId)?.session;
   const permsBadge = state.skipPermissions ? "[skip-perms] " : "";
-  const modeTag = state.showArchived ? "HIDDEN" : state.showAll ? "ALL" : "INTERACTIVE";
+  const modeTag = state.showArchived
+    ? "HIDDEN"
+    : state.showStarredOnly
+      ? "STARRED"
+      : state.showAll
+        ? "ALL"
+        : "INTERACTIVE";
   const rawRight = activeRec
     ? ` ${permsBadge}${activeRec.folder} · ${truncateDisplay(activeRec.title, 28)} `
     : ` ${permsBadge}${modeTag} `;
@@ -1152,11 +1204,14 @@ function buildFooterLine(state: RenderState): string {
     left = " HELP | ↑↓/jk Scroll | PgUp/PgDn Page | ? / F1 / Esc / q Close";
   } else if (state.showArchived) {
     left = " HIDDEN VIEW | ↑↓ Move | Enter Open | d/u Restore | / Filter | h/Esc Back | ? Help | q Detach";
+  } else if (state.showStarredOnly) {
+    left = " ★ STARRED | ↑↓ Move | Enter Open | s Unstar | g Group | / Filter | S/Esc Back | ? Help";
   } else if (state.groupMode === "grouped") {
-    left = " ↑↓ Move | Enter Open | Shift+↑↓/JK Reorder | d Hide | g Flat | / Filter | n New | ? Help | q Detach";
+    left = " ↑↓ Move | Enter Open | s Star | Shift+↑↓ Reorder | d Hide | g Flat | n New | ? Help | q Detach";
   } else {
+    const starTag = (state.starredCount ?? 0) > 0 ? `S ★(${state.starredCount})` : "S ★";
     const hidTag = state.archivedCount > 0 ? `h Hid(${state.archivedCount})` : "h Hid";
-    left = ` ↑↓ Move | Enter Open | d Hide | ${hidTag} | / Filter | g Group | n New | x Stop | ? Help | q Detach`;
+    left = ` ↑↓ Move | Enter Open | s Star | ${starTag} | d Hide | ${hidTag} | / Filter | g Group | ? Help`;
   }
 
   const maxRightW = Math.max(0, Math.floor(w * 0.45));
@@ -1166,7 +1221,13 @@ function buildFooterLine(state: RenderState): string {
   const leftStr = padRightDisplay(left, leftBudget);
 
   const focusTagColor =
-    focus === "pty" ? FG_GREEN : state.showArchived ? FG_YELLOW : FG_CYAN;
+    focus === "pty"
+      ? FG_GREEN
+      : state.showArchived
+        ? FG_YELLOW
+        : state.showStarredOnly
+          ? FG_GOLD
+          : FG_CYAN;
   return `${BG_FOOTER}${focusTagColor}${leftStr}${FG_MUTED}${right}${RST}`;
 }
 

@@ -68,6 +68,7 @@ export const WEB_UI_HTML = `<!doctype html>
     --cyan: #58a6ff;
     --green: #3fb950;
     --yellow: #d29922;
+    --gold: #f0c640;
     --red: #f85149;
     --magenta: #f778ba;
     --purple: #bc8cff;
@@ -103,6 +104,7 @@ export const WEB_UI_HTML = `<!doctype html>
   .btn-primary { background: #1f6feb; border-color: #388bfd; color: #fff; }
   .btn-accent { color: var(--cyan); border-color: #2c4a70; }
   .btn-warn { color: var(--yellow); border-color: #5a4414; }
+  .btn-gold { color: var(--gold); border-color: #6b5312; }
   .btn-danger { color: var(--red); border-color: #5c2222; }
   .btn-active { background: var(--bg-sel); border-color: var(--cyan); color: #fff; }
 
@@ -126,11 +128,14 @@ export const WEB_UI_HTML = `<!doctype html>
     border-radius: 8px; cursor: pointer; margin-bottom: 2px; border: 1px solid transparent;
   }
   .sess-row:hover { background: rgba(255,255,255,0.04); }
+  .sess-row.starred { border-left: 2px solid var(--gold); }
   .sess-row.active { background: var(--bg-sel); border-color: #388bfd66; }
+  .sess-row.starred.active { border-left-color: var(--gold); }
   .sess-glyph { width: 16px; text-align: center; font-size: 13px; flex-shrink: 0; }
   .g-blocked { color: var(--red); font-weight: 800; }
   .g-question { color: var(--magenta); font-weight: 800; }
   .g-working { color: var(--yellow); }
+  .g-gold { color: var(--gold); font-weight: 800; }
   .g-done, .g-unread { color: var(--cyan); }
   .g-idle { color: var(--green); }
   .g-detached { color: var(--dim); }
@@ -158,6 +163,8 @@ export const WEB_UI_HTML = `<!doctype html>
     padding: 4px 6px; border-radius: 6px; font-size: 12px;
   }
   .icon-btn:hover { background: rgba(255,255,255,0.08); color: var(--text); }
+  .icon-btn.star-on { color: var(--gold); }
+  .icon-btn.star-on:hover { color: var(--gold); }
 
   /* Main pane */
   .main { flex: 1; min-width: 0; display: flex; flex-direction: column; height: 100dvh; background: var(--bg); }
@@ -334,6 +341,7 @@ export const WEB_UI_HTML = `<!doctype html>
       <div class="sb-tabs">
         <button id="tab-flat" class="btn btn-active">Flat</button>
         <button id="tab-grouped" class="btn">Grouped</button>
+        <button id="tab-starred" class="btn" title="Show starred/important sessions only">★ (0)</button>
         <button id="tab-hidden" class="btn">Hidden (0)</button>
       </div>
       <input id="filter-input" class="search-input" type="search" placeholder="Filter project, title, path..." />
@@ -437,6 +445,7 @@ export const WEB_UI_HTML = `<!doctype html>
           <div class="help-item"><span class="help-icon g-detached">·</span><span class="help-desc">Saved session on disk (detached; opens via <code>agy -r</code> on demand)</span></div>
           <div class="help-item"><span class="help-icon g-detached">○</span><span class="help-desc">Exited PTY process</span></div>
           <div class="help-item"><span class="help-icon g-blocked">✕</span><span class="help-desc">Error state</span></div>
+          <div class="help-item"><span class="help-icon g-gold">★</span><span class="help-desc">Before title / star button: starred / important session (pins to top; TUI: <code>s</code> toggle, <code>S</code> filter)</span></div>
           <div class="help-item"><span class="help-icon g-done">*</span><span class="help-desc">TUI left-edge marker: currently open active session</span></div>
           <div class="help-item"><span class="help-icon" style="color:var(--muted)">REP/RD</span><span class="help-desc">Time since last agent reply / time since you last viewed the session</span></div>
         </div>
@@ -459,6 +468,7 @@ export const WEB_UI_HTML = `<!doctype html>
         <div class="help-grid">
           <div class="help-item"><span class="help-key">↑↓ / jk / Enter</span><span class="help-desc">Navigate and open session (or toggle project group)</span></div>
           <div class="help-item"><span class="help-key">/ · g · Shift+↑↓</span><span class="help-desc">Filter · Flat/Grouped · Reorder project group</span></div>
+          <div class="help-item"><span class="help-key">s · S</span><span class="help-desc">Star/unstar important session · Filter starred only</span></div>
           <div class="help-item"><span class="help-key">d · u · h · x</span><span class="help-desc">Hide · Undo · Hidden view · Stop running PTY</span></div>
           <div class="help-item"><span class="help-key">agy-cc help</span><span class="help-desc">Print status icons, keybindings &amp; CLI options in terminal</span></div>
         </div>
@@ -480,6 +490,7 @@ export const WEB_UI_HTML = `<!doctype html>
     groupMode: "flat",
     projectOrder: [],
     showHidden: false,
+    showStarredOnly: false,
     filter: "",
     collapsedGroups: new Set(),
     undoStack: [],
@@ -667,17 +678,31 @@ export const WEB_UI_HTML = `<!doctype html>
     };
   }
 
+  function comparePriority(a, b) {
+    if (Boolean(a.isNewTemp) !== Boolean(b.isNewTemp)) return a.isNewTemp ? -1 : 1;
+    if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+    if (Boolean(a.starred) !== Boolean(b.starred)) return a.starred ? -1 : 1;
+    return Math.max(b.lastReplyAtMs || 0, b.updatedAtMs || 0) - Math.max(a.lastReplyAtMs || 0, a.updatedAtMs || 0);
+  }
+
   function allMergedSessions() {
-    const base = state.showHidden
+    let base = state.showHidden
       ? state.catalog.filter((s) => s.archived)
       : [...state.tempSessions, ...state.catalog.filter((s) => !s.archived)];
+    if (!state.showHidden && state.showStarredOnly) {
+      base = base.filter((s) => s.starred);
+    }
     const q = state.filter.trim().toLowerCase();
-    if (!q) return base;
-    const terms = q.split(/\\s+/).filter(Boolean);
-    return base.filter((s) => {
-      const hay = (s.folder + " " + s.title + " " + s.cwd + " " + s.id + " " + (s.preview || "")).toLowerCase();
-      return terms.every((t) => hay.includes(t));
-    });
+    const filtered = !q
+      ? base
+      : (() => {
+          const terms = q.split(/\\s+/).filter(Boolean);
+          return base.filter((s) => {
+            const hay = (s.folder + " " + s.title + " " + s.cwd + " " + s.id + " " + (s.preview || "")).toLowerCase();
+            return terms.every((t) => hay.includes(t));
+          });
+        })();
+    return [...filtered].sort(comparePriority);
   }
 
   function isSpecificKind(k) {
@@ -755,6 +780,9 @@ export const WEB_UI_HTML = `<!doctype html>
 
   function renderSidebar() {
     const hiddenCount = state.catalog.filter((s) => s.archived).length;
+    const starredCount =
+      state.tempSessions.filter((s) => s.starred).length +
+      state.catalog.filter((s) => !s.archived && s.starred).length;
     const sessions = allMergedSessions();
     let liveCount = 0;
     let workingCount = 0;
@@ -779,9 +807,12 @@ export const WEB_UI_HTML = `<!doctype html>
     pillParts.push("●" + liveCount);
     pillEl.textContent = pillParts.join(" ");
     pillEl.className = "badge" + (approvalCount > 0 ? " badge-blocked" : questionCount > 0 ? " badge-question" : "");
+    $("tab-starred").textContent = "★ (" + starredCount + ")";
     $("tab-hidden").textContent = "Hidden (" + hiddenCount + ")";
     $("tab-flat").classList.toggle("btn-active", !state.showHidden && state.groupMode === "flat");
     $("tab-grouped").classList.toggle("btn-active", !state.showHidden && state.groupMode === "grouped");
+    $("tab-starred").classList.toggle("btn-gold", state.showStarredOnly && !state.showHidden);
+    $("tab-starred").classList.toggle("btn-active", state.showStarredOnly && !state.showHidden);
     $("tab-hidden").classList.toggle("btn-warn", state.showHidden);
     $("tab-hidden").classList.toggle("btn-active", state.showHidden);
 
@@ -789,7 +820,11 @@ export const WEB_UI_HTML = `<!doctype html>
     if (sessions.length === 0) {
       const empty = document.createElement("div");
       empty.style.cssText = "padding:24px 12px;text-align:center;color:var(--muted);font-size:13px;";
-      empty.textContent = state.showHidden ? "No hidden sessions" : "No matching sessions";
+      empty.textContent = state.showHidden
+        ? "No hidden sessions"
+        : state.showStarredOnly
+          ? "No starred sessions — click ☆ on any session to star it"
+          : "No matching sessions";
       elList.appendChild(empty);
       return;
     }
@@ -798,7 +833,11 @@ export const WEB_UI_HTML = `<!doctype html>
       const pty = state.ptys.get(s.id);
       const g = glyphFor(s, pty);
       const row = document.createElement("div");
-      row.className = "sess-row" + (s.id === state.activeSessionId ? " active" : "") + (g.unread ? " unread" : "");
+      row.className =
+        "sess-row" +
+        (s.starred ? " starred" : "") +
+        (s.id === state.activeSessionId ? " active" : "") +
+        (g.unread ? " unread" : "");
       const title = (s.isNewTemp && pty && pty.liveTitle) ? pty.liveTitle : s.title;
       const repStr = relAge(s.lastReplyAtMs);
       const rdStr = relAge(s.lastReadAtMs);
@@ -817,12 +856,26 @@ export const WEB_UI_HTML = `<!doctype html>
       const glyphEl = row.querySelector(".sess-glyph");
       glyphEl.textContent = g.ch;
       glyphEl.title = g.label || "";
-      row.querySelector(".sess-title").textContent = title;
+      row.querySelector(".sess-title").textContent = (s.starred ? "★ " : "") + title;
       const subTag = (s.activeSubagentCount || 0) > 0 ? " · sub:" + s.activeSubagentCount : "";
       row.querySelector(".sess-folder").textContent = (s.folder || "~") + subTag;
       row.onclick = () => openSession(s.id);
 
       const btns = row.querySelector(".sess-row-btns");
+      const starB = document.createElement("button");
+      starB.className = "icon-btn" + (s.starred ? " star-on" : "");
+      starB.title = s.starred ? "Remove star" : "Star / mark important";
+      starB.textContent = s.starred ? "★" : "☆";
+      starB.onclick = (e) => {
+        e.stopPropagation();
+        const next = !s.starred;
+        s.starred = next;
+        sendWs({ type: "set-starred", sessionId: s.id, starred: next });
+        showToast((next ? '★ Starred "' : '☆ Unstarred "') + title + '"');
+        renderSidebar();
+        renderTopbar();
+      };
+      btns.appendChild(starB);
       if (pty && pty.runState !== "exited") {
         const stopB = document.createElement("button");
         stopB.className = "icon-btn";
@@ -859,13 +912,9 @@ export const WEB_UI_HTML = `<!doctype html>
         if (!groups.has(k)) groups.set(k, []);
         groups.get(k).push(s);
       }
-      // Policy: within each project sort by completion/reply recency; between projects keep fixed/manual order
+      // Policy: within each project sort by new temp + pinned + starred + completion/reply recency; between projects keep fixed/manual order
       for (const list of groups.values()) {
-        list.sort((a, b) => {
-          if (Boolean(a.isNewTemp) !== Boolean(b.isNewTemp)) return a.isNewTemp ? -1 : 1;
-          if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
-          return Math.max(b.lastReplyAtMs || 0, b.updatedAtMs || 0) - Math.max(a.lastReplyAtMs || 0, a.updatedAtMs || 0);
-        });
+        list.sort(comparePriority);
       }
       const present = Array.from(groups.keys());
       const ordered = [];
@@ -975,7 +1024,7 @@ export const WEB_UI_HTML = `<!doctype html>
         g.state === "blocked"
           ? " · " + g.ch + " " + g.label
           : "";
-      $("top-title").textContent = (rec.isNewTemp && pty && pty.liveTitle) ? pty.liveTitle : rec.title;
+      $("top-title").textContent = (rec.starred ? "★ " : "") + ((rec.isNewTemp && pty && pty.liveTitle) ? pty.liveTitle : rec.title);
       $("top-sub").textContent = (rec.folder || "~") + (rec.cwd ? " · " + rec.cwd : "") + waitTag;
       $("btn-stop").style.display = pty && pty.runState !== "exited" ? "inline-flex" : "none";
     } else {
@@ -1100,7 +1149,8 @@ export const WEB_UI_HTML = `<!doctype html>
   $("btn-refresh").onclick = () => sendWs({ type: "refresh" });
   $("tab-flat").onclick = () => { state.showHidden = false; state.groupMode = "flat"; renderSidebar(); };
   $("tab-grouped").onclick = () => { state.showHidden = false; state.groupMode = "grouped"; renderSidebar(); };
-  $("tab-hidden").onclick = () => { state.showHidden = !state.showHidden; renderSidebar(); };
+  $("tab-starred").onclick = () => { state.showHidden = false; state.showStarredOnly = !state.showStarredOnly; renderSidebar(); };
+  $("tab-hidden").onclick = () => { state.showHidden = !state.showHidden; if (state.showHidden) state.showStarredOnly = false; renderSidebar(); };
   $("filter-input").oninput = (e) => { state.filter = e.target.value; renderSidebar(); };
   $("btn-prev").onclick = () => switchRelative(-1);
   $("btn-next").onclick = () => switchRelative(1);

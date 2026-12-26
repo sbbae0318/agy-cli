@@ -84,7 +84,10 @@ export class CommandCenterApp {
   private groupMode: GroupMode;
   private showAll: boolean;
   private showArchived: boolean;
+  private showStarredOnly: boolean;
   private archivedSet: Set<string>;
+  private starredSet: Set<string>;
+  private unstarredSet: Set<string>;
   private archiveUndoStack: string[] = [];
   private filterQuery = "";
 
@@ -142,8 +145,11 @@ export class CommandCenterApp {
     this.groupMode = opts.groupMode;
     this.showAll = opts.showAll;
     this.showArchived = opts.showArchived ?? false;
+    this.showStarredOnly = !this.showArchived && (opts.showStarredOnly ?? false);
     this.uiState = loadUiState(opts.statePath);
     this.archivedSet = new Set(this.uiState.archivedIds ?? []);
+    this.starredSet = new Set(this.uiState.starredIds ?? []);
+    this.unstarredSet = new Set(this.uiState.unstarredIds ?? []);
     this.localPtyStateDir = defaultPtyStateDir(opts.socketPath);
   }
 
@@ -304,6 +310,8 @@ export class CommandCenterApp {
     this.tempSessions = payload.tempSessions;
     this.uiState = payload.uiState;
     this.archivedSet = new Set(payload.uiState.archivedIds ?? []);
+    this.starredSet = new Set(payload.uiState.starredIds ?? []);
+    this.unstarredSet = new Set(payload.uiState.unstarredIds ?? []);
     this.daemonWebInfo = payload.web ?? null;
 
     // Sync RemotePtyProxy map
@@ -616,6 +624,9 @@ export class CommandCenterApp {
         return;
       case "new-session":
         this.openNewSessionModal();
+        return;
+      case "toggle-star":
+        this.toggleStarSelectedSession();
         return;
       case "hide-or-restore":
         this.archiveOrRestoreSelectedSession();
@@ -949,6 +960,10 @@ export class CommandCenterApp {
             this.filterQuery = "";
             this.rebuildItems();
             this.scheduleRender();
+          } else if (this.showStarredOnly) {
+            this.showStarredOnly = false;
+            this.rebuildItems();
+            this.flashStatus("Showing all active sessions");
           } else if (this.showArchived) {
             this.showArchived = false;
             this.rebuildItems();
@@ -1011,6 +1026,10 @@ export class CommandCenterApp {
       this.flashStatus("Refreshed session catalog");
     } else if (ch === "n") {
       this.openNewSessionModal();
+    } else if (ch === "s") {
+      this.toggleStarSelectedSession();
+    } else if (ch === "S") {
+      this.toggleStarredOnlyView();
     } else if (ch === "d") {
       this.archiveOrRestoreSelectedSession();
     } else if (ch === "u") {
@@ -1450,6 +1469,9 @@ export class CommandCenterApp {
     const normCwd = normalizeDirPath(cwd);
     if (this.showArchived) {
       this.showArchived = false;
+    }
+    if (this.showStarredOnly) {
+      this.showStarredOnly = false;
     }
 
     const isNarrow = this.isNarrowTerminal();
@@ -1945,6 +1967,93 @@ export class CommandCenterApp {
     return count;
   }
 
+  private getStarredCount(): number {
+    let count = 0;
+    for (const s of this.tempSessions) {
+      if (s.starred) count++;
+    }
+    for (const s of this.catalog) {
+      if (!s.archived && s.starred) count++;
+    }
+    return count;
+  }
+
+  private persistStarredState(): void {
+    this.uiState.starredIds = Array.from(this.starredSet);
+    this.uiState.unstarredIds = Array.from(this.unstarredSet);
+    this.scheduleStateSave();
+  }
+
+  private toggleStarSelectedSession(): void {
+    const item = this.items[this.selectedIndex];
+    if (!item || item.kind !== "session" || !item.session) {
+      this.flashStatus("Select a session to star/unstar");
+      return;
+    }
+    const session = item.session;
+    const nextStarred = !session.starred;
+    session.starred = nextStarred;
+
+    if (!session.isNewTemp) {
+      if (nextStarred) {
+        this.starredSet.add(session.id);
+        this.unstarredSet.delete(session.id);
+      } else {
+        this.starredSet.delete(session.id);
+        this.unstarredSet.add(session.id);
+      }
+      if (!this.daemonClient) {
+        this.persistStarredState();
+      }
+    }
+
+    if (this.daemonClient) {
+      this.daemonClient.send({
+        type: "set-starred",
+        sessionId: session.id,
+        starred: nextStarred,
+      });
+    }
+
+    if (this.showStarredOnly && !nextStarred && this.getStarredCount() === 0) {
+      this.showStarredOnly = false;
+      this.rebuildItems(session.id);
+    } else if (this.showStarredOnly && !nextStarred) {
+      this.rebuildItems();
+    } else {
+      this.rebuildItems(session.id);
+    }
+    this.renderer.invalidate();
+    this.flashStatus(
+      nextStarred
+        ? `★ Starred "${truncateDisplay(session.title, 26)}" (S to filter starred)`
+        : `☆ Unstarred "${truncateDisplay(session.title, 26)}"`
+    );
+  }
+
+  private toggleStarredOnlyView(): void {
+    if (this.showArchived) {
+      this.showArchived = false;
+      this.showStarredOnly = true;
+    } else {
+      this.showStarredOnly = !this.showStarredOnly;
+    }
+    this.selectedIndex = 0;
+    this.scrollTop = 0;
+    this.rebuildItems();
+    this.renderer.invalidate();
+    if (this.showStarredOnly) {
+      const cnt = this.getStarredCount();
+      this.flashStatus(
+        cnt > 0
+          ? `★ Starred sessions (${cnt}) — s unstar · Enter open · S/Esc back`
+          : "No starred sessions (press s on any session, or S/Esc to return)"
+      );
+    } else {
+      this.flashStatus("Showing all active sessions");
+    }
+  }
+
   private countLivePtys(): number {
     let n = 0;
     for (const pty of this.getLivePtys().values()) {
@@ -2082,6 +2191,9 @@ export class CommandCenterApp {
 
   private toggleArchivedView(): void {
     this.showArchived = !this.showArchived;
+    if (this.showArchived) {
+      this.showStarredOnly = false;
+    }
     this.selectedIndex = 0;
     this.scrollTop = 0;
     this.rebuildItems();
@@ -2182,6 +2294,8 @@ export class CommandCenterApp {
       cwdMapPath: this.opts.cwdMapPath,
       readTimes: this.uiState.readTimes,
       archivedIds: this.archivedSet,
+      starredIds: this.starredSet,
+      unstarredIds: this.unstarredSet,
       includeArchived: true,
       includeSubagents: this.showAll,
     });
@@ -2232,6 +2346,12 @@ export class CommandCenterApp {
           this.uiState.readTimes[match.id] = readAt;
           this.scheduleStateSave();
         }
+        if (tempRec.starred) {
+          this.starredSet.add(m.to);
+          this.unstarredSet.delete(m.to);
+          if (match) match.starred = true;
+          this.persistStarredState();
+        }
         this.tempSessionMeta.delete(m.from);
       }
     }
@@ -2277,6 +2397,12 @@ export class CommandCenterApp {
         match.lastReadAtMs = readAt;
         this.uiState.readTimes[match.id] = readAt;
         this.scheduleStateSave();
+      }
+      if (temp.starred) {
+        this.starredSet.add(match.id);
+        this.unstarredSet.delete(match.id);
+        match.starred = true;
+        this.persistStarredState();
       }
       this.tempSessionMeta.delete(temp.id);
     }
@@ -2329,9 +2455,12 @@ export class CommandCenterApp {
   }
 
   private rebuildItems(keepSessionId?: string, keepGroupHeader?: string): void {
-    const merged = this.showArchived
+    let merged = this.showArchived
       ? this.catalog.filter((s) => s.archived)
       : [...this.tempSessions, ...this.catalog.filter((s) => !s.archived)];
+    if (!this.showArchived && this.showStarredOnly) {
+      merged = merged.filter((s) => s.starred);
+    }
     const filtered = filterSessions(merged, this.filterQuery);
     this.items = buildSidebarItems(
       filtered,
@@ -2395,6 +2524,8 @@ export class CommandCenterApp {
         showAll: this.showAll,
         showArchived: this.showArchived,
         archivedCount: this.getArchivedCount(),
+        showStarredOnly: this.showStarredOnly,
+        starredCount: this.getStarredCount(),
         skipPermissions: this.opts.agyArgs.includes("--dangerously-skip-permissions"),
         daemonConnected: this.daemonClient !== null,
         draggingDivider: this.draggingDivider,

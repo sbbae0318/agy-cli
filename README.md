@@ -47,9 +47,12 @@ A **PTY-embedded Command Center TUI** for Google Antigravity CLI (`agy`) — bro
   - `?` (magenta): Waiting for your answer (clarifying question / `ask_question` via OSC 7501 or DB `waiting_steps`)
   - `!` (red): Needs approval / sign-in (tool permission, command confirmation, or auth via OSC 7501, statusLine bridge, or DB `waiting_steps`)
   - `◐` (yellow spinner): Working / running (active turn, background task, or running subagents)
-  - `★` (cyan): Unread output or completed in background
+  - `★` (cyan, status column): Unread output or completed in background
   - `●` (green): Live attached PTY (idle/ready)
   - `·` (dim): Saved session on disk (auto-spawns `agy -r <id>` in its workspace directory on demand)
+- **Important / Starred sessions (`s` / `S`)**: Mark key sessions as important/starred from the sidebar (`s`), mobile footer (`[★]`), or Web UI (`☆`/`★` button):
+  - Starred sessions display a gold **`★`** badge before their title and automatically pin to the top (globally in Flat mode, and at the top of each project group in Grouped mode without disturbing fixed project order).
+  - Press `S` (or `--starred`, or the `★ (N)` tab in Web UI) to filter down to starred sessions only. Persisted in `~/.cache/agy-cc/state.json` and compatible with AGY `annotations/*.pbtxt` `starred:true`.
 - **Standalone catalog discovery**: Reads `~/.gemini/antigravity-cli/conversation_summaries.db`, `annotations/*.pbtxt`, `history.jsonl`, and `~/.cache/agy-statusline/cwd-map.json` directly — works from any normal shell.
 - **Non-destructive session hide/archive (`d` / `u` / `h`)**: Clean finished sessions out of your Command Center list without deleting conversation history on disk:
   - Press `d` (or `Delete`) to hide the selected session (automatically stops any running background PTY).
@@ -121,6 +124,7 @@ agy-cc --sidebar-width 50
 
 # Non-interactive aligned table or JSON output
 agy-cc --list
+agy-cc --list --starred
 agy-cc --list --archived
 agy-cc --json
 ```
@@ -168,6 +172,8 @@ When `dangerouslySkipPermissions` is enabled, the bottom status bar shows `[skip
 | `g` | Toggle Flat aligned ↔ Grouped by project (fixed project order; recency applies only inside each project) |
 | `Shift+↑` / `Shift+↓` or `K` / `J` or `{` / `}` | Manually reorder the selected project group up / down (persisted in `state.json`) |
 | `n` | Launch a new `agy` session in a chosen directory |
+| `s` | Star / unstar selected session as important (gold `★`, pins to top) |
+| `S` | Toggle Starred-only view (`[STR]`) |
 | `d` / `Delete` | Hide/archive selected session from CC list (stops PTY if running; data stays on disk). In Hidden view, restores it |
 | `u` | Undo last hide (or restore selected session in Hidden view) |
 | `h` | Toggle Hidden/Archived sessions view (`[HID]`) |

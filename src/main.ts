@@ -124,6 +124,7 @@ Options:
   --flat                             Start sidebar in flat aligned mode (default)
   --sidebar-width <N>                Initial sidebar width in columns (default: 52)
   --all                              Include subagent / workflow conversations
+  --starred                          Show starred/important sessions only (or filter --list/--json)
   --archived                         Show hidden/archived sessions view (or filter --list/--json)
   --status                           Show background daemon status, live sessions, and Web UI URL
   --kill, --stop-daemon              Stop background daemon and all running child agy PTYs
@@ -156,6 +157,7 @@ Status Icons:
   ·   (dim)     Saved session on disk (detached; opens with agy -r on demand)
   ○   (dim)     Exited PTY process
   ✕   (red)     Error state
+  ★   (gold)    Before title: starred / important session (toggle: s, filter: S)
   *   (left)    Currently open active session in the right pane
   REP / RD      Time since last agent reply / time since you last viewed the session
 
@@ -168,7 +170,7 @@ Keybindings:
   Alt+- / Alt+=             Shrink / widen left CC sidebar (or drag │ divider with mouse)
   Shift+PgUp / PgDn         Scroll right-pane PTY scrollback history
   Alt+Q / q                 Detach cleanly (keeps live sessions running in background daemon)
-  Sidebar: ↑↓/jk Move · Enter/Tab Open · ? Help · d Hide · u Undo · h Hid · g Group · Shift+↑↓/JK Reorder · n New · x Stop
+  Sidebar: ↑↓/jk Move · Enter/Tab Open · s Star · S Starred · ? Help · d Hide · u Undo · h Hid · g Group · Shift+↑↓/JK Reorder · n New · x Stop
   Mobile (<72 cols): Tap session to open fullscreen · Tap [◀ CC] [▲] [▼] [+] [?] on bottom bar
 `;
 
@@ -260,6 +262,8 @@ export function parseCliArgs(
       opts.showAll = true;
     } else if (arg === "--archived" || arg === "--hidden") {
       opts.showArchived = true;
+    } else if (arg === "--starred" || arg === "--favorites") {
+      opts.showStarredOnly = true;
     } else if (arg === "--daemon") {
       opts.runDaemon = true;
     } else if (arg === "--no-daemon" || arg === "--standalone") {
@@ -326,7 +330,10 @@ function printSessionTable(opts: AppOptions): void {
     cwdMapPath: opts.cwdMapPath,
     readTimes: uiState.readTimes,
     archivedIds: uiState.archivedIds,
+    starredIds: uiState.starredIds,
+    unstarredIds: uiState.unstarredIds,
     onlyArchived: opts.showArchived,
+    onlyStarred: opts.showStarredOnly,
     includeSubagents: opts.showAll,
   });
   const cols = process.stdout.columns || 120;
@@ -359,9 +366,10 @@ function printSessionTable(opts: AppOptions): void {
           : eff.unread
             ? "•"
             : "·";
+    const titleLabel = s.starred ? `★ ${s.title}` : s.title;
     const row =
       `  ${padRightDisplay(s.folder, folderW, ".")} | ` +
-      `${padRightDisplay(s.title, titleW)}  ` +
+      `${padRightDisplay(titleLabel, titleW)}  ` +
       `${st} ${padLeftDisplay(formatRelativeAge(s.lastReplyAtMs, now), repW)} ` +
       `${padLeftDisplay(formatRelativeAge(s.lastReadAtMs, now), rdW)}  ` +
       `${s.id.slice(0, idW)}`;
@@ -376,7 +384,10 @@ function printSessionJson(opts: AppOptions): void {
     cwdMapPath: opts.cwdMapPath,
     readTimes: uiState.readTimes,
     archivedIds: uiState.archivedIds,
+    starredIds: uiState.starredIds,
+    unstarredIds: uiState.unstarredIds,
     onlyArchived: opts.showArchived,
+    onlyStarred: opts.showStarredOnly,
     includeSubagents: opts.showAll,
   });
   console.log(JSON.stringify(sessions, null, 2));

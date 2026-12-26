@@ -391,6 +391,11 @@ export function startWebServer(
             if (id) daemon.unarchiveSession(id);
             break;
           }
+          case "set-starred": {
+            const id = String(msg.sessionId ?? "");
+            if (id) daemon.setSessionStarred(id, Boolean(msg.starred));
+            break;
+          }
           case "refresh":
             daemon.refreshCatalog(true);
             break;

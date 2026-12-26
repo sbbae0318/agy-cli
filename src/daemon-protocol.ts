@@ -100,6 +100,7 @@ export type ClientMessage =
   | { type: "stop-pty"; sessionId: string }
   | { type: "archive-session"; sessionId: string }
   | { type: "unarchive-session"; sessionId: string }
+  | { type: "set-starred"; sessionId: string; starred: boolean }
   | { type: "mark-read"; sessionId: string }
   | { type: "save-sidebar-width"; width: number }
   | { type: "save-project-order"; projectOrder: string[] };
