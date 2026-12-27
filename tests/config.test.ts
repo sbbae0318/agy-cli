@@ -100,10 +100,51 @@ describe("CLI args and user config", () => {
     for (const glyph of ["?", "!", "◐", "★", "●", "•", "·", "○", "✕", "*"]) {
       expect(HELP_TEXT).toContain(glyph);
     }
+    expect(HELP_TEXT).toContain("--fullscreen");
+    expect(HELP_TEXT).toContain("--split");
     expect(HELP_TEXT).toContain("--starred");
     expect(HELP_TEXT).toContain("s Star");
     expect(HELP_TEXT).toContain("Del Hide");
+    expect(HELP_TEXT).toContain("Ctrl+\\ / F3");
     expect(HELP_TEXT).toContain("F1 / Alt+?");
     expect(HELP_TEXT).toContain("? Help");
+  });
+
+  test("supports --fullscreen / --split CLI flags, config viewMode, and state.json viewMode persistence", () => {
+    const dir = mkdtempSync(join(tmpdir(), "agy-cc-viewmode-"));
+    try {
+      const statePath = join(dir, "state.json");
+      const cfgPath = join(dir, "config.json");
+      writeFileSync(statePath, JSON.stringify({ viewMode: "fullscreen", readTimes: {} }));
+
+      // Restores persisted viewMode from state.json
+      const fromState = parseCliArgs([], "/tmp/nonexistent-agy-cc-config.json", statePath);
+      expect("help" in fromState).toBe(false);
+      if ("help" in fromState) return;
+      expect(fromState.viewMode).toBe("fullscreen");
+      expect(fromState.viewModeExplicit).toBe(false);
+
+      // Config fullscreenMode boolean overrides state.json
+      writeFileSync(cfgPath, JSON.stringify({ fullscreenMode: false }));
+      const fromCfg = parseCliArgs([], cfgPath, statePath);
+      expect("help" in fromCfg).toBe(false);
+      if ("help" in fromCfg) return;
+      expect(fromCfg.viewMode).toBe("split");
+
+      // Explicit CLI --fullscreen / --split overrides config & sets viewModeExplicit
+      const cliFull = parseCliArgs(["--fullscreen"], cfgPath, statePath);
+      expect("help" in cliFull).toBe(false);
+      if ("help" in cliFull) return;
+      expect(cliFull.viewMode).toBe("fullscreen");
+      expect(cliFull.viewModeExplicit).toBe(true);
+
+      const cliSplit = parseCliArgs(["--split"], cfgPath, statePath);
+      expect("help" in cliSplit).toBe(false);
+      if ("help" in cliSplit) return;
+      expect(cliSplit.viewMode).toBe("split");
+      expect(cliSplit.viewModeExplicit).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { UiState } from "./store.ts";
-import type { BlockedKind, PtyRenderView, PtyRunState, SessionRecord } from "./types.ts";
+import type { BlockedKind, PtyRenderView, PtyRunState, SessionRecord, ViewMode } from "./types.ts";
 
 export function defaultDaemonSocketPath(homeDir = homedir()): string {
   const envSock = process.env.AGY_CC_SOCKET;
@@ -103,6 +103,7 @@ export type ClientMessage =
   | { type: "set-starred"; sessionId: string; starred: boolean }
   | { type: "mark-read"; sessionId: string }
   | { type: "save-sidebar-width"; width: number }
+  | { type: "save-view-mode"; viewMode: ViewMode }
   | { type: "save-project-order"; projectOrder: string[] };
 
 export type DaemonMessage =

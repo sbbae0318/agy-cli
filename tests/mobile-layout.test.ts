@@ -6,7 +6,11 @@ import {
   computeLayout,
   getHelpTotalLines,
   isFullscreenOnlyViewport,
+  resolveEffectiveViewMode,
   ScreenRenderer,
+  setViewModeState,
+  toggleViewModeState,
+  type ViewModeState,
 } from "../src/renderer.ts";
 import { buildSidebarItems } from "../src/store.ts";
 import type { PtyRenderView, SessionRecord } from "../src/types.ts";
@@ -593,5 +597,83 @@ describe("Stage 1: mobile responsive layout & HTML terminal renderer", () => {
       statusMessage: "",
     });
     expect(mobileBtns.map((b) => b.action)).toContain("toggle-star");
+  });
+
+  test("stateful Full Screen Mode <-> Split Screen Mode swaps cleanly on desktop, compact, and tiny terminals", () => {
+    // 1. Desktop (140x40): starts in split, toggle enters Full Screen Mode (AGY CC <-> Session fullscreen only)
+    let state: ViewModeState = { viewMode: "split", forceSplitOnCompact: false };
+    expect(resolveEffectiveViewMode(140, 40, state).effectiveMode).toBe("split");
+
+    const toFull = toggleViewModeState(140, 40, state);
+    expect(toFull.changed).toBe(true);
+    expect(toFull.effectiveMode).toBe("fullscreen");
+    expect(toFull.shouldPersist).toBe(true);
+    state = toFull.next;
+
+    // In Full Screen Mode on desktop: sidebar focus -> 100% fullscreen AGY CC; pty focus -> 100% fullscreen Session
+    const deskFullCC = computeLayout(140, 40, "split", 52, "sidebar", "fullscreen");
+    expect(deskFullCC.isFullscreen).toBe(true);
+    expect(deskFullCC.canSplit).toBe(true);
+    expect(deskFullCC.mode).toBe("list-only");
+    expect(deskFullCC.sidebarCols).toBe(140);
+    expect(deskFullCC.ptyCols).toBe(0);
+
+    const deskFullPty = computeLayout(140, 40, "split", 52, "pty", "fullscreen");
+    expect(deskFullPty.isFullscreen).toBe(true);
+    expect(deskFullPty.mode).toBe("pty-only");
+    expect(deskFullPty.sidebarCols).toBe(0);
+    expect(deskFullPty.ptyCols).toBe(140);
+
+    // Desktop Full Screen Mode exposes clickable [Split] button in both CC and PTY footers
+    const fullPtyBtns = computeFooterButtons({
+      layout: deskFullPty,
+      focus: "pty",
+      activeSessionId: "s1",
+      showArchived: false,
+      archivedCount: 0,
+    });
+    expect(fullPtyBtns.map((b) => b.action)).toContain("open-sidebar");
+    expect(fullPtyBtns.map((b) => b.action)).toContain("toggle-fullscreen");
+
+    const fullCcBtns = computeFooterButtons({
+      layout: deskFullCC,
+      focus: "sidebar",
+      activeSessionId: "s1",
+      showArchived: false,
+      archivedCount: 0,
+    });
+    expect(fullCcBtns.map((b) => b.action)).toContain("open-pty");
+    expect(fullCcBtns.map((b) => b.action)).toContain("toggle-fullscreen");
+
+    // Toggle back to Split Screen Mode on desktop
+    const backSplit = toggleViewModeState(140, 40, state);
+    expect(backSplit.changed).toBe(true);
+    expect(backSplit.effectiveMode).toBe("split");
+    expect(backSplit.shouldPersist).toBe(true);
+    state = backSplit.next;
+
+    const deskSplit = computeLayout(140, 40, "split", 52, "pty", "split");
+    expect(deskSplit.isFullscreen).toBe(false);
+    expect(deskSplit.mode).toBe("split");
+    expect(deskSplit.sidebarCols).toBe(52);
+    expect(deskSplit.ptyCols).toBe(87);
+
+    // 2. Compact splittable screen (80x28): defaults to Full Screen even when desktop prefers split,
+    //    allows explicit in-session swap to Split without overwriting desktop preference
+    expect(resolveEffectiveViewMode(80, 28, state).effectiveMode).toBe("fullscreen");
+    const compactSplit = toggleViewModeState(80, 28, state);
+    expect(compactSplit.changed).toBe(true);
+    expect(compactSplit.effectiveMode).toBe("split");
+    expect(compactSplit.shouldPersist).toBe(false);
+    expect(compactSplit.next.forceSplitOnCompact).toBe(true);
+    const compactSplitLayout = computeLayout(80, 28, "split", 36, "pty", "split");
+    expect(compactSplitLayout.isFullscreen).toBe(false);
+    expect(compactSplitLayout.mode).toBe("split");
+
+    // 3. Tiny portrait phone (48x30, < 60 cols): stays safely in Full Screen Mode even if split requested
+    const tinyTrySplit = setViewModeState(48, 30, state, "split");
+    expect(tinyTrySplit.changed).toBe(false);
+    expect(tinyTrySplit.effectiveMode).toBe("fullscreen");
+    expect(tinyTrySplit.reason).toContain("min 60 cols");
   });
 });

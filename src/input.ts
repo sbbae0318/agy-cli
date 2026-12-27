@@ -8,7 +8,7 @@ export type GlobalAction =
   | "nav-right"
   | "quick-prev"
   | "quick-next"
-  | "toggle-sidebar"
+  | "toggle-fullscreen"
   | "toggle-focus"
   | "resize-shrink"
   | "resize-grow"
@@ -141,6 +141,7 @@ export function parseInputChunk(chunk: string): KeyEvent[] {
         else if (ch === "F") events.push({ kind: "special", name: "end", raw: seq });
         else if (ch === "P") events.push({ kind: "global", action: "toggle-help", raw: seq }); // F1
         else if (ch === "Q") events.push({ kind: "global", action: "toggle-focus", raw: seq }); // F2
+        else if (ch === "R") events.push({ kind: "global", action: "toggle-fullscreen", raw: seq }); // F3
         else events.push({ kind: "raw", raw: seq });
         i += seq.length;
         continue;
@@ -187,8 +188,8 @@ export function parseInputChunk(chunk: string): KeyEvent[] {
     i += ch.length;
 
     if (ch === "\x1c") {
-      // Ctrl+\
-      events.push({ kind: "global", action: "toggle-sidebar", raw: ch });
+      // Ctrl+\ -> swap between Full Screen Mode and Split Screen Mode
+      events.push({ kind: "global", action: "toggle-fullscreen", raw: ch });
     } else if (ch === "\x07" || ch === "\x00") {
       // Ctrl+G or Ctrl+Space -> effortless CC Sidebar ↔ Session PTY focus toggle
       events.push({ kind: "global", action: "toggle-focus", raw: ch });
@@ -239,6 +240,11 @@ function mapCsiSequence(seq: string): KeyEvent {
     seq === "\x1b[63;3u"
   ) {
     return { kind: "global", action: "toggle-help", raw: seq };
+  }
+
+  // Full Screen Mode <-> Split Screen Mode toggle: F3 (\x1b[13~ / \x1b[1;1R / Kitty \x1b[57366u)
+  if (seq === "\x1b[13~" || seq === "\x1b[1;1R" || seq === "\x1b[57366u") {
+    return { kind: "global", action: "toggle-fullscreen", raw: seq };
   }
 
   // Easy CC ↔ Session focus toggle variants: F2 (\x1b[12~ / \x1b[1;1Q), Ctrl+Tab, Kitty Ctrl+Space

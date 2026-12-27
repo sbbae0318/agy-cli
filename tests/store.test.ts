@@ -635,14 +635,16 @@ describe("store parsers", () => {
       writeFileSync(join(annDir, "sess-ann-star.pbtxt"), 'title:"Annotation Starred" starred:true\n');
       writeFileSync(join(annDir, "sess-pinned.pbtxt"), 'title:"Pinned Top" pinned:true\n');
 
-      // Persist starredIds + unstarredIds round-trip
+      // Persist starredIds + unstarredIds + viewMode round-trip
       const stateFile = join(root, "state.json");
       saveUiState(stateFile, {
         readTimes: {},
+        viewMode: "fullscreen",
         starredIds: ["sess-old-star", "sess-old-star"],
         unstarredIds: ["sess-ann-star"],
       });
       const loaded = loadUiState(stateFile);
+      expect(loaded.viewMode).toBe("fullscreen");
       expect(loaded.starredIds).toEqual(["sess-old-star"]);
       expect(loaded.unstarredIds).toEqual(["sess-ann-star"]);
 

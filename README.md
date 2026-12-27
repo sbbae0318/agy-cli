@@ -32,9 +32,11 @@ A **PTY-embedded Command Center TUI** for Google Antigravity CLI (`agy`) — bro
 - **Zero `tmux` dependency + Persistent Background Daemon**: Embeds real `agy` CLI processes directly using native `Bun.Terminal` PTYs and `@xterm/headless` inside a lightweight Unix-socket background daemon (`~/.cache/agy-cc/daemon.sock`, `0600`).
   - Pressing **`q` or `Alt+Q` detaches cleanly** while all running `agy` sessions keep executing in the background (with full screen state, scrollback, and in-progress turns preserved).
   - Run `agy-cc` again to reattach instantaneously, `agy-cc --status` to inspect running sessions, or `agy-cc --kill` to stop the daemon and all child PTYs (or pass `--no-daemon` for single-process mode).
-- **Mobile & Phone Portrait Auto-Fullscreen (`< 100 cols` or portrait aspect ratio)**: Automatically operates in **fullscreen-only mode** (fullscreen AGY CC list ↔ fullscreen AGY prompt, never cramped side-by-side split) on mobile SSH terminals (Termius, Blink, Termux) — tap any session once to open fullscreen PTY, and tap **`[◀ CC]`** (or anywhere on the bottom bar) / **`[▶ PTY]`** / `Ctrl+G` / `Ctrl+\` to switch back and forth cleanly (buttons stay visible even during toast notices).
+- **Stateful Full Screen Mode ↔ Split Screen Mode (`Ctrl+\` / `F3` / `f` / `[Split]`)**: Swap cleanly between side-by-side **Split Screen Mode** and dedicated **Full Screen Mode** on any screen size (desktop, tablet, or phone):
+  - **Full Screen Mode**: Exclusively alternates between **100% fullscreen AGY CC** and **100% fullscreen active Session** (never splits side-by-side). Single-click or `Enter`/`Tab` opens a session fullscreen; `Ctrl+G`/`F2`/`[◀ CC]`/bottom-bar tap returns to fullscreen AGY CC; press `Ctrl+\` / `F3` / `f` / `[Split]` anytime to swap back to Split Screen Mode.
+  - Automatically defaults to Full Screen Mode on phones & portrait screens (`< 100 cols` or portrait ratio), and persists your desktop preference in `~/.cache/agy-cc/state.json` (or override on launch via `--fullscreen` / `--split`).
 - **Built-in Mobile & Desktop Web UI (`agy-cc web` / `--web`)**: Zero-CDN, self-contained responsive Web App backed by the exact same live daemon PTY pool:
-  - Fullscreen AGY CC ↔ fullscreen AGY prompt switching on phones and portrait viewports (`☰ CC` / `▶ PTY`), split view on desktop.
+  - Stateful **Full Screen Mode (`⛶ Full`) ↔ Split Screen Mode (`◫ Split`)** toggle on desktop, tablet, and mobile (`F3` or header button; fullscreen AGY CC ↔ fullscreen session via `☰ CC` / `▶ PTY`).
   - Native mobile Korean/CJK IME prompt composer + quick TUI key chips (`Esc`, `Tab`, `⇧Tab`, arrows, `Ctrl+C`, `PgUp`/`PgDn`) + toggleable direct terminal keyboard mode.
   - TrueColor HTML terminal streaming over WebSocket with line-level diffs, New Session arbitrary-path browser, and Hide/Undo/Hidden controls.
   - Automatic random access-token authentication (`HttpOnly` cookie) whenever bound to a non-loopback address (`--web-host 0.0.0.0`).
@@ -107,6 +109,10 @@ agy-cc --web
 # Start grouped by project folder
 agy-cc --grouped
 
+# Start in Full Screen Mode (AGY CC <-> Session fullscreen only) or Split Screen Mode
+agy-cc --fullscreen
+agy-cc --split
+
 # Immediately open a specific conversation by ID prefix
 agy-cc --open a1b2c3d4
 
@@ -157,8 +163,8 @@ When `dangerouslySkipPermissions` is enabled, the bottom status bar shows `[skip
 | `Ctrl+G` / `Ctrl+Space` / `F2` | Effortless focus toggle between AGY CC Sidebar ↔ Session PTY (`Ctrl+Tab` and `Alt+←`/`Alt+→` also supported) |
 | `Alt+↑` / `Alt+↓` | Quick-switch to previous / next session |
 | `Alt+N` | Open New Session launcher from anywhere (known projects or any directory path) |
-| `Ctrl+\` | Toggle Sidebar (`Split ↔ Fullscreen PTY`) |
-| `Alt+-` / `Alt+=` | Shrink / widen left CC sidebar (`Shift+Alt+←/→` and `Ctrl+Alt+←/→` also supported) |
+| `Ctrl+\` / `F3` | Swap between **Full Screen Mode** (AGY CC ↔ Session fullscreen only) and **Split Screen Mode** |
+| `Alt+-` / `Alt+=` | Shrink / widen left CC sidebar in Split mode (`Shift+Alt+←/→` and `Ctrl+Alt+←/→` also supported) |
 | `Shift+PgUp` / `PgDn` | Scroll right-pane PTY scrollback history |
 | `F1` / `Alt+?` | Toggle interactive Help overlay (status icons & all keybindings) |
 | `Alt+Q` | Detach from daemon cleanly (keeps running sessions alive; use `agy-cc --kill` to stop all) |
@@ -170,6 +176,7 @@ When `dangerouslySkipPermissions` is enabled, the bottom status bar shows `[skip
 | `Enter` / `Tab` / `→` | Attach & focus selected session (or expand/collapse project group) |
 | `/` | Live incremental filter across project, title, path, and ID |
 | `g` | Toggle Flat aligned ↔ Grouped by project (fixed project order; recency applies only inside each project) |
+| `f` | Swap between **Full Screen Mode** (AGY CC ↔ Session fullscreen only) and **Split Screen Mode** |
 | `Shift+↑` / `Shift+↓` or `K` / `J` or `{` / `}` | Manually reorder the selected project group up / down (persisted in `state.json`) |
 | `n` | Launch a new `agy` session in a chosen directory |
 | `s` | Star / unstar selected session as important (gold `★`, pins to top) |

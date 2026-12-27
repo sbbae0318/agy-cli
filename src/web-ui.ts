@@ -309,23 +309,28 @@ export const WEB_UI_HTML = `<!doctype html>
     font-family: var(--mono); font-size: 13px; line-height: 1.28; white-space: pre;
   }
 
-  /* Responsive Mobile / Phone Portrait Layout (fullscreen-only AGY CC <-> AGY Prompt) */
+  /* Stateful Full Screen Mode (AGY CC fullscreen <-> active Session fullscreen only) */
+  .app.fullscreen-mode .menu-btn { display: inline-flex; }
+  .app.fullscreen-mode .mobile-back-btn.show { display: inline-flex; }
+  .app.fullscreen-mode .sidebar {
+    position: fixed; inset: 0; width: 100vw; max-width: 100vw; border-right: 0;
+    transform: translateX(-100%); transition: transform 0.16s ease-out;
+  }
+  .app.fullscreen-mode .sidebar.open { transform: translateX(0); }
+  .app.fullscreen-mode .drawer-mask.show { display: none; }
+
+  /* Responsive Mobile / Phone Portrait Layout */
   @media (max-width: 820px), (orientation: portrait) and (max-width: 1024px) {
-    .menu-btn { display: inline-flex; }
-    .mobile-back-btn.show { display: inline-flex; }
-    .sidebar {
-      position: fixed; inset: 0; width: 100vw; max-width: 100vw; border-right: 0;
-      transform: translateX(-100%); transition: transform 0.16s ease-out;
-    }
-    .sidebar.open { transform: translateX(0); }
-    .drawer-mask.show { display: none; }
     #term, #cell-measure { font-size: 11.5px; line-height: 1.26; }
     .t-row { height: 1.26em; }
+  }
+  @media (max-width: 560px) {
+    .view-mode-btn { display: none; }
   }
 </style>
 </head>
 <body>
-<div class="app">
+<div id="app" class="app">
   <div id="drawer-mask" class="drawer-mask"></div>
   <aside id="sidebar" class="sidebar">
     <div class="sb-header">
@@ -334,7 +339,8 @@ export const WEB_UI_HTML = `<!doctype html>
         <span id="live-pill" class="badge">●0</span>
       </div>
       <div class="sb-actions">
-        <button id="btn-close-cc" class="btn btn-accent mobile-back-btn" title="Return to active AGY prompt">▶ PTY</button>
+        <button id="btn-close-cc" class="btn btn-accent mobile-back-btn" title="Return to active AGY session">▶ PTY</button>
+        <button id="btn-sb-view-mode" class="btn view-mode-btn" title="Swap Full Screen Mode ↔ Split Screen Mode (F3)">⛶ Full</button>
         <button id="btn-help" class="btn" title="Help — Status icons &amp; shortcuts (?)">?</button>
         <button id="btn-refresh" class="btn" title="Refresh">↻</button>
         <button id="btn-new" class="btn btn-primary" title="New session">+ New</button>
@@ -364,6 +370,7 @@ export const WEB_UI_HTML = `<!doctype html>
         <button id="btn-next" class="btn" title="Next session">▶</button>
         <button id="btn-top-new" class="btn btn-accent" title="New session">+</button>
         <button id="btn-stop" class="btn btn-danger" title="Stop running PTY" style="display:none">■</button>
+        <button id="btn-view-mode" class="btn view-mode-btn" title="Swap Full Screen Mode ↔ Split Screen Mode (F3)">⛶ Full</button>
         <button id="btn-mode" class="btn" title="Toggle Prompt Bar / Direct Terminal Keyboard">⌨</button>
         <button id="btn-top-help" class="btn" title="Help — Status icons &amp; shortcuts">?</button>
       </div>
@@ -460,7 +467,7 @@ export const WEB_UI_HTML = `<!doctype html>
           <div class="help-item"><span class="help-key">Ctrl+G / F2 / Ctrl+Space</span><span class="help-desc">Toggle focus between Sidebar and Session PTY</span></div>
           <div class="help-item"><span class="help-key">Alt+↑ / Alt+↓</span><span class="help-desc">Quick-switch previous / next session</span></div>
           <div class="help-item"><span class="help-key">Alt+N</span><span class="help-desc">Start new session in any project or directory</span></div>
-          <div class="help-item"><span class="help-key">Ctrl+\\</span><span class="help-desc">Toggle Split ↔ Fullscreen PTY</span></div>
+          <div class="help-item"><span class="help-key">Ctrl+\\ / F3 / f</span><span class="help-desc">Swap Full Screen Mode (CC ↔ Session fullscreen) ↔ Split Screen Mode</span></div>
           <div class="help-item"><span class="help-key">Alt+- / Alt+=</span><span class="help-desc">Resize sidebar (or drag divider)</span></div>
           <div class="help-item"><span class="help-key">Shift+PgUp / PgDn</span><span class="help-desc">Scroll PTY scrollback history</span></div>
           <div class="help-item"><span class="help-key">Alt+Q / q</span><span class="help-desc">Detach cleanly (live sessions stay running in daemon)</span></div>
@@ -505,10 +512,14 @@ export const WEB_UI_HTML = `<!doctype html>
     ws: null,
     reconnectTimer: null,
     candidates: [],
+    viewMode: "split",
+    forceSplitOnCompact: false,
+    lastCompactViewport: false,
     initialMobileViewSynced: false,
   };
 
   const $ = (id) => document.getElementById(id);
+  const elApp = $("app");
   const elSidebar = $("sidebar");
   const elMask = $("drawer-mask");
   const elList = $("session-list");
@@ -527,13 +538,71 @@ export const WEB_UI_HTML = `<!doctype html>
 
   const MOBILE_MQ = "(max-width: 820px), (orientation: portrait) and (max-width: 1024px)";
   const isMobile = () => window.matchMedia(MOBILE_MQ).matches;
+  const canSplitWeb = () => window.innerWidth > 560;
   state.directMode = !isMobile() && !("ontouchstart" in window);
+  state.lastCompactViewport = isMobile();
+  try {
+    const savedMode = localStorage.getItem("agy_cc_view_mode");
+    if (savedMode === "fullscreen" || savedMode === "split") state.viewMode = savedMode;
+  } catch { /* ignore */ }
+
+  function isFullscreenModeActive() {
+    if (!canSplitWeb()) return true;
+    if (isMobile()) return !state.forceSplitOnCompact;
+    return state.viewMode === "fullscreen";
+  }
+
+  function applyViewMode(showNotice = false) {
+    const full = isFullscreenModeActive();
+    elApp.classList.toggle("fullscreen-mode", full);
+    const label = full ? "◫ Split" : "⛶ Full";
+    const tip = full
+      ? "Swap to Split Screen Mode (F3)"
+      : "Swap to Full Screen Mode — AGY CC ↔ Session fullscreen only (F3)";
+    for (const id of ["btn-view-mode", "btn-sb-view-mode"]) {
+      const b = $(id);
+      if (!b) continue;
+      b.textContent = label;
+      b.title = tip;
+      b.classList.toggle("btn-active", full);
+    }
+    if (!full) {
+      elSidebar.classList.remove("open");
+      elMask.classList.remove("show");
+    } else if (!state.activeSessionId) {
+      elSidebar.classList.add("open");
+    }
+    requestAnimationFrame(() => measureTermSize());
+    if (showNotice) {
+      showToast(full ? "Full Screen Mode (AGY CC ↔ Session)" : "Split Screen Mode");
+    }
+  }
+
+  function setViewMode(targetMode) {
+    if (targetMode === "split" && !canSplitWeb()) {
+      showToast("Screen too narrow for Split mode");
+      return;
+    }
+    if (isMobile()) {
+      state.forceSplitOnCompact = targetMode === "split";
+    } else {
+      state.viewMode = targetMode;
+      state.forceSplitOnCompact = false;
+      try { localStorage.setItem("agy_cc_view_mode", targetMode); } catch { /* ignore */ }
+    }
+    applyViewMode(true);
+  }
+
+  function toggleViewMode() {
+    setViewMode(isFullscreenModeActive() ? "split" : "fullscreen");
+  }
 
   function syncInputMode() {
     elDock.classList.toggle("direct-mode", state.directMode);
     $("btn-mode").classList.toggle("btn-active", state.directMode);
   }
   syncInputMode();
+  applyViewMode(false);
 
   function openDrawer(open) {
     if (open) {
@@ -598,8 +667,16 @@ export const WEB_UI_HTML = `<!doctype html>
     }
   }
   new ResizeObserver(() => measureTermSize()).observe(elTermWrap);
-  window.addEventListener("resize", () => measureTermSize());
-  window.addEventListener("orientationchange", () => setTimeout(() => measureTermSize(), 120));
+  function handleViewportResize() {
+    const compactNow = isMobile();
+    if (compactNow && !state.lastCompactViewport) {
+      state.forceSplitOnCompact = false;
+    }
+    state.lastCompactViewport = compactNow;
+    applyViewMode(false);
+  }
+  window.addEventListener("resize", handleViewportResize);
+  window.addEventListener("orientationchange", () => setTimeout(handleViewportResize, 120));
 
   function sendWs(obj) {
     if (state.ws && state.ws.readyState === WebSocket.OPEN) {
@@ -635,7 +712,7 @@ export const WEB_UI_HTML = `<!doctype html>
         }
         if (!state.initialMobileViewSynced) {
           state.initialMobileViewSynced = true;
-          if (isMobile() && !state.activeSessionId) {
+          if (isFullscreenModeActive() && !state.activeSessionId) {
             openDrawer(true);
           }
         }
@@ -1167,6 +1244,8 @@ export const WEB_UI_HTML = `<!doctype html>
   // Wire UI buttons
   $("btn-menu").onclick = () => openDrawer(!elSidebar.classList.contains("open"));
   $("btn-close-cc").onclick = () => openDrawer(false);
+  $("btn-view-mode").onclick = () => toggleViewMode();
+  $("btn-sb-view-mode").onclick = () => toggleViewMode();
   $("btn-welcome-list").onclick = () => openDrawer(true);
   elMask.onclick = () => openDrawer(false);
   $("btn-refresh").onclick = () => sendWs({ type: "refresh" });
@@ -1305,6 +1384,11 @@ export const WEB_UI_HTML = `<!doctype html>
     if (e.key === "F1") {
       e.preventDefault();
       toggleHelpModal();
+      return;
+    }
+    if (e.key === "F3") {
+      e.preventDefault();
+      toggleViewMode();
       return;
     }
     if (e.key === "Escape" && elHelpModal.classList.contains("open")) {

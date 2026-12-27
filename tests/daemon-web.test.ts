@@ -136,6 +136,9 @@ done
       expect(html).toContain('id="help-modal"');
       expect(html).toContain('id="tab-starred"');
       expect(html).toContain('id="btn-close-cc"');
+      expect(html).toContain('id="btn-view-mode"');
+      expect(html).toContain('id="btn-sb-view-mode"');
+      expect(html).toContain(".app.fullscreen-mode");
       expect(html).toContain("width: 100vw");
       expect(html).toContain("orientation: portrait");
       expect(html).toContain("Status Icons");

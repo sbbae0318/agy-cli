@@ -29,7 +29,7 @@ import {
   saveUiState,
   type UiState,
 } from "./store.ts";
-import { DEFAULT_WEB_PORT, type AppOptions, type SessionRecord } from "./types.ts";
+import { DEFAULT_WEB_PORT, type AppOptions, type SessionRecord, type ViewMode } from "./types.ts";
 import {
   buildPickerCandidates,
   collectWorkspaceEntries,
@@ -976,6 +976,11 @@ export class AgyDaemon {
     this.scheduleStateSave();
   }
 
+  saveViewMode(viewMode: ViewMode): void {
+    this.uiState.viewMode = viewMode;
+    this.scheduleStateSave();
+  }
+
   saveProjectOrder(projectOrder: string[]): void {
     this.uiState.projectOrder = Array.from(
       new Set(projectOrder.filter((x) => typeof x === "string" && x.trim().length > 0))
@@ -1256,6 +1261,12 @@ export class AgyDaemon {
 
       case "save-sidebar-width":
         this.saveSidebarWidth(msg.width);
+        return;
+
+      case "save-view-mode":
+        if (msg.viewMode === "fullscreen" || msg.viewMode === "split") {
+          this.saveViewMode(msg.viewMode);
+        }
         return;
 
       case "save-project-order":

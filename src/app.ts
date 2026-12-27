@@ -19,9 +19,12 @@ import {
   effectiveSessionState,
   getHelpTotalLines,
   isFullscreenOnlyViewport,
+  resolveEffectiveViewMode,
   ScreenRenderer,
+  setViewModeState,
   type FooterButtonAction,
   type LayoutMetrics,
+  type ViewModeState,
 } from "./renderer.ts";
 import {
   buildSidebarItems,
@@ -42,6 +45,7 @@ import {
   type PtyRenderView,
   type SessionRecord,
   type SidebarItem,
+  type ViewMode,
 } from "./types.ts";
 import { truncateDisplay } from "./unicode.ts";
 import {
@@ -80,6 +84,8 @@ export class CommandCenterApp {
   private collapsedGroups = new Set<string>();
 
   private layoutMode: LayoutMode = "split";
+  private viewModeState: ViewModeState;
+  private lastCompactViewport: boolean;
   private focus: FocusTarget = "sidebar";
   private groupMode: GroupMode;
   private showAll: boolean;
@@ -150,6 +156,16 @@ export class CommandCenterApp {
     this.archivedSet = new Set(this.uiState.archivedIds ?? []);
     this.starredSet = new Set(this.uiState.starredIds ?? []);
     this.unstarredSet = new Set(this.uiState.unstarredIds ?? []);
+    const initialViewMode: ViewMode =
+      opts.viewMode ?? this.uiState.viewMode ?? "split";
+    this.viewModeState = {
+      viewMode: initialViewMode,
+      forceSplitOnCompact: Boolean(opts.viewModeExplicit && opts.viewMode === "split"),
+    };
+    this.lastCompactViewport = isFullscreenOnlyViewport(
+      process.stdout.columns || 120,
+      process.stdout.rows || 36
+    );
     this.localPtyStateDir = defaultPtyStateDir(opts.socketPath);
   }
 
@@ -157,16 +173,87 @@ export class CommandCenterApp {
     return this.daemonClient ? this.remotePtys : this.localPtys;
   }
 
-  private isNarrowTerminal(): boolean {
+  /**
+   * Returns the effective view mode ("fullscreen" or "split") for the current terminal size & state.
+   */
+  getViewMode(): ViewMode {
     const cols = process.stdout.columns || 120;
     const rows = process.stdout.rows || 36;
-    return isFullscreenOnlyViewport(cols, rows);
+    return resolveEffectiveViewMode(cols, rows, this.viewModeState).effectiveMode;
+  }
+
+  private isFullscreenActive(): boolean {
+    return this.getViewMode() === "fullscreen";
+  }
+
+  /**
+   * State-changing function to explicitly enter Full Screen Mode (`true`) or Split Screen Mode (`false`).
+   * In Full Screen Mode, AGY CC and the active Session PTY each occupy 100% fullscreen exclusively.
+   */
+  setFullscreenMode(enabled: boolean): boolean {
+    const cols = process.stdout.columns || 120;
+    const rows = process.stdout.rows || 36;
+    const target: ViewMode = enabled ? "fullscreen" : "split";
+    const res = setViewModeState(cols, rows, this.viewModeState, target);
+    this.viewModeState = res.next;
+
+    if (!res.changed) {
+      if (res.reason) {
+        this.flashStatus(res.reason);
+      }
+      return false;
+    }
+
+    if (res.shouldPersist) {
+      this.uiState.viewMode = res.next.viewMode;
+      if (this.daemonClient) {
+        this.daemonClient.send({ type: "save-view-mode", viewMode: res.next.viewMode });
+      } else {
+        this.scheduleStateSave();
+      }
+    }
+
+    if (res.effectiveMode === "split") {
+      this.layoutMode = "split";
+      if (this.activeSessionId && this.getActivePty()) {
+        this.setActivePtyFlag(this.focus === "pty");
+      }
+    } else {
+      if (this.focus === "pty" && this.activeSessionId && this.getActivePty()) {
+        this.setActivePtyFlag(true);
+      } else if (this.focus === "pty") {
+        this.focus = "sidebar";
+      }
+    }
+
+    this.onResize();
+    this.flashStatus(
+      res.effectiveMode === "fullscreen"
+        ? "Full Screen Mode — AGY CC ↔ Session fullscreen (Ctrl+\\ or F3 for Split)"
+        : "Split Screen Mode (Ctrl+\\ or F3 for Full Screen)"
+    );
+    return true;
+  }
+
+  /**
+   * State-changing function to swap between Full Screen Mode and Split Screen Mode.
+   */
+  toggleFullscreenMode(): boolean {
+    return this.setFullscreenMode(this.getViewMode() !== "fullscreen");
   }
 
   private getLayout(): LayoutMetrics {
     const cols = process.stdout.columns || 120;
     const rows = process.stdout.rows || 36;
-    return computeLayout(cols, rows, this.layoutMode, this.opts.sidebarWidth, this.focus);
+    const effectiveMode = resolveEffectiveViewMode(cols, rows, this.viewModeState).effectiveMode;
+    return computeLayout(
+      cols,
+      rows,
+      this.layoutMode,
+      this.opts.sidebarWidth,
+      this.focus,
+      effectiveMode
+    );
   }
 
   async start(): Promise<void> {
@@ -336,6 +423,9 @@ export class CommandCenterApp {
     // Reconcile activeSessionId if promoted from temp -> real UUID or stopped
     if (!this.initialDaemonStateResolved) {
       this.initialDaemonStateResolved = true;
+      if (!this.opts.viewModeExplicit && payload.uiState.viewMode) {
+        this.viewModeState.viewMode = payload.uiState.viewMode;
+      }
       if (payload.lastActiveSessionId && this.remotePtys.has(payload.lastActiveSessionId)) {
         this.activeSessionId = payload.lastActiveSessionId;
       }
@@ -355,7 +445,7 @@ export class CommandCenterApp {
           this.activeSessionId = null;
           if (this.focus === "pty") {
             this.focus = "sidebar";
-            if (!this.isNarrowTerminal() && this.layoutMode === "pty-only") {
+            if (!this.isFullscreenActive() && this.layoutMode === "pty-only") {
               this.layoutMode = "split";
             }
           }
@@ -390,7 +480,7 @@ export class CommandCenterApp {
     this.activeSessionId = sessionId;
     if (focusPty) {
       this.focus = "pty";
-      if (!this.isNarrowTerminal() && this.layoutMode === "list-only") {
+      if (!this.isFullscreenActive() && this.layoutMode === "list-only") {
         this.layoutMode = "split";
       }
     }
@@ -455,6 +545,15 @@ export class CommandCenterApp {
   };
 
   private onResize = (): void => {
+    const cols = process.stdout.columns || 120;
+    const rows = process.stdout.rows || 36;
+    const compactNow = isFullscreenOnlyViewport(cols, rows);
+    if (compactNow && !this.lastCompactViewport) {
+      // Resized into phone/portrait dimensions -> automatically resume Full Screen Mode
+      this.viewModeState.forceSplitOnCompact = false;
+    }
+    this.lastCompactViewport = compactNow;
+
     const layout = this.getLayout();
     this.renderer.invalidate();
     if (layout.ptyCols > 0 && this.activeSessionId) {
@@ -493,8 +592,8 @@ export class CommandCenterApp {
         case "nav-right":
           this.navigateRight();
           return;
-        case "toggle-sidebar":
-          this.toggleSidebar();
+        case "toggle-fullscreen":
+          this.toggleFullscreenMode();
           return;
         case "toggle-focus":
           if (this.focus === "pty") this.navigateLeft();
@@ -597,7 +696,7 @@ export class CommandCenterApp {
     }
     this.setActivePtyFlag(false);
     this.focus = "sidebar";
-    if (!this.isNarrowTerminal() && this.layoutMode === "pty-only") {
+    if (!this.isFullscreenActive() && this.layoutMode === "pty-only") {
       this.layoutMode = "split";
     }
     this.onResize();
@@ -607,7 +706,7 @@ export class CommandCenterApp {
     const activePty = this.getActivePty();
     if (this.activeSessionId && activePty && activePty.isRunning()) {
       this.focus = "pty";
-      if (!this.isNarrowTerminal() && this.layoutMode === "list-only") {
+      if (!this.isFullscreenActive() && this.layoutMode === "list-only") {
         this.layoutMode = "split";
       }
       this.markSessionRead(this.activeSessionId, false);
@@ -634,6 +733,9 @@ export class CommandCenterApp {
         return;
       case "new-session":
         this.openNewSessionModal();
+        return;
+      case "toggle-fullscreen":
+        this.toggleFullscreenMode();
         return;
       case "toggle-star":
         this.toggleStarSelectedSession();
@@ -706,8 +808,8 @@ export class CommandCenterApp {
           return;
         }
       }
-      // On phone/fullscreen PTY, tapping anywhere else on the bottom bar returns to AGY CC
-      if (this.focus === "pty" && (layout.isNarrow || layout.mode === "pty-only")) {
+      // In Full Screen Mode PTY, tapping anywhere else on the bottom bar returns to AGY CC
+      if (this.focus === "pty" && (layout.isFullscreen || layout.mode === "pty-only")) {
         this.enterSidebarFocus();
       }
       return;
@@ -773,7 +875,7 @@ export class CommandCenterApp {
               const now = Date.now();
               const isDouble =
                 clickedIdx === this.lastModalClickIdx &&
-                (layout.isNarrow || now - this.lastModalClickAtMs < 400);
+                (layout.isFullscreen || now - this.lastModalClickAtMs < 400);
               this.lastModalClickIdx = clickedIdx;
               this.lastModalClickAtMs = now;
               this.newSessionIndex = clickedIdx;
@@ -909,8 +1011,8 @@ export class CommandCenterApp {
             const item = this.items[clickedIdx]!;
             if (item.kind === "group-header") {
               this.toggleGroupCollapse(item.groupName!);
-            } else if (layout.isNarrow) {
-              // Mobile/narrow UX: single tap immediately opens fullscreen PTY!
+            } else if (layout.isFullscreen) {
+              // Full Screen Mode UX: single click/tap immediately opens fullscreen session PTY!
               this.openSelectedSession(true);
             } else if (isDouble || item.session!.id === this.activeSessionId) {
               this.openSelectedSession(true);
@@ -1036,6 +1138,8 @@ export class CommandCenterApp {
       this.flashStatus(
         `Sidebar: ${this.groupMode === "grouped" ? "Grouped by project" : "Flat aligned"}`
       );
+    } else if (ch === "f") {
+      this.toggleFullscreenMode();
     } else if (ch === "a") {
       this.showAll = !this.showAll;
       if (this.daemonClient) {
@@ -1495,8 +1599,7 @@ export class CommandCenterApp {
       this.showStarredOnly = false;
     }
 
-    const isNarrow = this.isNarrowTerminal();
-    if (!isNarrow && this.layoutMode === "list-only") {
+    if (!this.isFullscreenActive() && this.layoutMode === "list-only") {
       this.layoutMode = "split";
     }
     this.focus = "pty";
@@ -1583,7 +1686,7 @@ export class CommandCenterApp {
 
   private navigateLeft(): void {
     if (this.focus === "new-session" || this.focus === "help") {
-      if (!this.isNarrowTerminal() && this.layoutMode === "pty-only") {
+      if (!this.isFullscreenActive() && this.layoutMode === "pty-only") {
         this.layoutMode = "split";
       }
       this.focus = "sidebar";
@@ -1596,7 +1699,7 @@ export class CommandCenterApp {
       return;
     }
 
-    if (this.isNarrowTerminal()) {
+    if (this.isFullscreenActive()) {
       if (this.focus === "pty") {
         this.enterSidebarFocus();
       }
@@ -1632,7 +1735,7 @@ export class CommandCenterApp {
       return;
     }
 
-    if (this.isNarrowTerminal()) {
+    if (this.isFullscreenActive()) {
       this.enterPtyFocus();
       return;
     }
@@ -1660,31 +1763,6 @@ export class CommandCenterApp {
     } else if (this.focus === "pty" && this.layoutMode === "split") {
       this.layoutMode = "pty-only";
       this.onResize();
-    }
-  }
-
-  private toggleSidebar(): void {
-    if (this.isNarrowTerminal()) {
-      if (this.focus === "pty") {
-        this.enterSidebarFocus();
-      } else if (this.focus === "sidebar") {
-        this.enterPtyFocus();
-      } else {
-        this.enterSidebarFocus();
-      }
-      return;
-    }
-
-    if (this.layoutMode === "pty-only") {
-      this.layoutMode = "split";
-      this.onResize();
-    } else if (this.getActivePty()) {
-      this.layoutMode = "pty-only";
-      this.focus = "pty";
-      this.setActivePtyFlag(true);
-      this.onResize();
-    } else {
-      this.flashStatus("Open a session first before hiding sidebar");
     }
   }
 
@@ -1723,9 +1801,8 @@ export class CommandCenterApp {
     if (!item || item.kind !== "session" || !item.session) return;
     const session = item.session;
 
-    const isNarrow = this.isNarrowTerminal();
     if (focusPty) {
-      if (!isNarrow && this.layoutMode === "list-only") {
+      if (!this.isFullscreenActive() && this.layoutMode === "list-only") {
         this.layoutMode = "split";
       }
       this.focus = "pty";
@@ -1858,7 +1935,10 @@ export class CommandCenterApp {
   }
 
   private resizeSidebarBy(delta: number): void {
-    if (this.isNarrowTerminal()) return;
+    if (this.isFullscreenActive()) {
+      this.flashStatus("Switch to Split mode (Ctrl+\\ or F3) to resize sidebar");
+      return;
+    }
     if (this.layoutMode === "pty-only") {
       this.layoutMode = "split";
     }
@@ -1939,7 +2019,7 @@ export class CommandCenterApp {
       if (this.focus === "pty") {
         this.focus = "sidebar";
       }
-      if (!this.isNarrowTerminal() && this.layoutMode === "pty-only") {
+      if (!this.isFullscreenActive() && this.layoutMode === "pty-only") {
         this.layoutMode = "split";
       }
     }
@@ -2110,7 +2190,7 @@ export class CommandCenterApp {
       if (this.focus === "pty") {
         this.focus = "sidebar";
       }
-      if (!this.isNarrowTerminal() && this.layoutMode === "pty-only") {
+      if (!this.isFullscreenActive() && this.layoutMode === "pty-only") {
         this.layoutMode = "split";
       }
     }

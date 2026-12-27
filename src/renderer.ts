@@ -7,6 +7,7 @@ import {
   mergeBlockedKinds,
 } from "./store.ts";
 import {
+  MIN_SPLIT_COLS,
   NARROW_BREAKPOINT_COLS,
   PORTRAIT_MAX_COLS,
   type BlockedKind,
@@ -17,6 +18,7 @@ import {
   type PtyRunState,
   type SessionRecord,
   type SidebarItem,
+  type ViewMode,
 } from "./types.ts";
 import {
   displayWidth,
@@ -55,7 +57,12 @@ export interface LayoutMetrics {
   cols: number;
   rows: number;
   mode: LayoutMode;
+  /** True when terminal dimensions themselves are compact / phone / portrait */
   isNarrow: boolean;
+  /** True when currently operating in Full Screen Mode (fullscreen AGY CC <-> fullscreen Session only) */
+  isFullscreen: boolean;
+  /** True when terminal is wide enough (>= MIN_SPLIT_COLS) to enter Split Screen Mode */
+  canSplit: boolean;
   sidebarCols: number;
   dividerCol: number; // -1 if no divider
   ptyX: number; // 0-based x origin of right pane
@@ -65,9 +72,16 @@ export interface LayoutMetrics {
   sidebarBodyRows: number;
 }
 
+export interface ViewModeState {
+  /** Persisted user preference: "split" or "fullscreen" */
+  viewMode: ViewMode;
+  /** In-session override allowing split on compact-but-splittable viewports (>= MIN_SPLIT_COLS) */
+  forceSplitOnCompact: boolean;
+}
+
 /**
- * Detect mobile / phone / portrait / compact terminals that should ALWAYS run
- * fullscreen-only (AGY CC list OR active AGY PTY, never side-by-side split).
+ * Detect mobile / phone / portrait / compact terminals that default to
+ * Full Screen Mode (AGY CC list OR active AGY PTY, never cramped side-by-side split).
  *
  * Since terminal cells are roughly 2× taller than wide:
  * - `cols < 100` covers phones in portrait (even with soft keyboard open) and narrow panes.
@@ -81,24 +95,137 @@ export function isFullscreenOnlyViewport(cols: number, rows: number): boolean {
   return false;
 }
 
+/**
+ * Resolve the effective mode ("fullscreen" vs "split") from terminal dimensions and user ViewModeState.
+ */
+export function resolveEffectiveViewMode(
+  cols: number,
+  rows: number,
+  state: ViewModeState
+): { effectiveMode: ViewMode; isCompactViewport: boolean; canSplit: boolean } {
+  const safeCols = Math.max(30, cols);
+  const safeRows = Math.max(10, rows);
+  const isCompactViewport = isFullscreenOnlyViewport(safeCols, safeRows);
+  const canSplit = safeCols >= MIN_SPLIT_COLS;
+
+  if (!canSplit) {
+    return { effectiveMode: "fullscreen", isCompactViewport, canSplit };
+  }
+  if (isCompactViewport) {
+    return {
+      effectiveMode: state.forceSplitOnCompact ? "split" : "fullscreen",
+      isCompactViewport,
+      canSplit,
+    };
+  }
+  return {
+    effectiveMode: state.viewMode === "fullscreen" ? "fullscreen" : "split",
+    isCompactViewport,
+    canSplit,
+  };
+}
+
+/**
+ * Pure state-changing transition function to set Full Screen Mode or Split Screen Mode.
+ */
+export function setViewModeState(
+  cols: number,
+  rows: number,
+  current: ViewModeState,
+  target: ViewMode
+): {
+  next: ViewModeState;
+  effectiveMode: ViewMode;
+  changed: boolean;
+  shouldPersist: boolean;
+  reason?: string;
+} {
+  const before = resolveEffectiveViewMode(cols, rows, current);
+  if (target === "split" && !before.canSplit) {
+    return {
+      next: current,
+      effectiveMode: "fullscreen",
+      changed: false,
+      shouldPersist: false,
+      reason: `Terminal too narrow for Split mode (min ${MIN_SPLIT_COLS} cols)`,
+    };
+  }
+
+  let next: ViewModeState;
+  let shouldPersist = false;
+  if (before.isCompactViewport) {
+    // On compact/phone viewports, toggle an in-session override without clobbering desktop preference
+    next = {
+      viewMode: current.viewMode,
+      forceSplitOnCompact: target === "split",
+    };
+  } else {
+    next = {
+      viewMode: target,
+      forceSplitOnCompact: false,
+    };
+    shouldPersist = true;
+  }
+
+  const after = resolveEffectiveViewMode(cols, rows, next);
+  return {
+    next,
+    effectiveMode: after.effectiveMode,
+    changed: after.effectiveMode !== before.effectiveMode,
+    shouldPersist,
+  };
+}
+
+/**
+ * Pure state-changing function to swap between Full Screen Mode and Split Screen Mode.
+ */
+export function toggleViewModeState(
+  cols: number,
+  rows: number,
+  current: ViewModeState
+): {
+  next: ViewModeState;
+  effectiveMode: ViewMode;
+  changed: boolean;
+  shouldPersist: boolean;
+  reason?: string;
+} {
+  const { effectiveMode } = resolveEffectiveViewMode(cols, rows, current);
+  const target: ViewMode = effectiveMode === "fullscreen" ? "split" : "fullscreen";
+  return setViewModeState(cols, rows, current, target);
+}
+
 export function computeLayout(
   cols: number,
   rows: number,
   requestedMode: LayoutMode,
   preferredSidebarWidth: number,
-  focus: FocusTarget = "sidebar"
+  focus: FocusTarget = "sidebar",
+  viewMode: "auto" | ViewMode = "auto"
 ): LayoutMetrics {
   const safeCols = Math.max(30, cols);
   const safeRows = Math.max(10, rows);
   const bodyRows = safeRows - 1; // Reserve bottom row for status/hint bar
   const isNarrow = isFullscreenOnlyViewport(safeCols, safeRows);
+  const canSplit = safeCols >= MIN_SPLIT_COLS;
 
-  // On phone / portrait / compact terminals, ALWAYS operate in fullscreen-only mode
-  // strictly driven by active focus (never split, never desynced from focus!):
-  // - focus === "pty" -> fullscreen active AGY prompt (`pty-only`)
+  // Determine whether Full Screen Mode is active:
+  // - "fullscreen": always fullscreen-only (AGY CC <-> active Session) on ANY screen size
+  // - "split": split screen unless terminal is physically too narrow (< MIN_SPLIT_COLS)
+  // - "auto" (default): automatic fullscreen on phone/portrait/compact viewports
+  const isFullscreen =
+    viewMode === "fullscreen"
+      ? true
+      : viewMode === "split"
+        ? !canSplit
+        : isNarrow;
+
+  // In Full Screen Mode, ALWAYS render strictly fullscreen based on active focus
+  // (never side-by-side split, never desynced from focus):
+  // - focus === "pty" -> fullscreen active AGY session (`pty-only`)
   // - sidebar / filter / new-session / help -> fullscreen AGY CC (`list-only`)
   let mode = requestedMode;
-  if (isNarrow) {
+  if (isFullscreen) {
     mode = focus === "pty" ? "pty-only" : "list-only";
   }
 
@@ -108,6 +235,8 @@ export function computeLayout(
       rows: safeRows,
       mode,
       isNarrow,
+      isFullscreen,
+      canSplit,
       sidebarCols: safeCols,
       dividerCol: -1,
       ptyX: safeCols,
@@ -124,6 +253,8 @@ export function computeLayout(
       rows: safeRows,
       mode,
       isNarrow,
+      isFullscreen,
+      canSplit,
       sidebarCols: 0,
       dividerCol: -1,
       ptyX: 0,
@@ -146,6 +277,8 @@ export function computeLayout(
     rows: safeRows,
     mode,
     isNarrow,
+    isFullscreen,
+    canSplit,
     sidebarCols,
     dividerCol,
     ptyX,
@@ -687,7 +820,8 @@ function buildRightWelcomeLines(state: RenderState): string[] {
   card.push(`${FG_CYAN}g${RST} / ${FG_CYAN}Shift+↑↓${RST}   Group by project (fixed order; ${FG_CYAN}K/J${RST} or ${FG_CYAN}Shift+↑↓${RST} reorders)`);
   card.push(`${FG_GOLD}s${RST} / ${FG_GOLD}S${RST}          Star/important session (pins to top) · Filter starred only`);
   card.push(`${FG_CYAN}Del${RST} / ${FG_CYAN}u${RST} / ${FG_CYAN}h${RST}     Hide/Archive session · Undo · View hidden`);
-  card.push(`${FG_CYAN}Ctrl+\\${RST} / ${FG_CYAN}[]${RST}    Toggle fullscreen PTY · Resize sidebar (or drag │)`);
+  card.push(`${FG_CYAN}Ctrl+\\ / F3 / f${RST} Swap Full Screen Mode ↔ Split Screen Mode`);
+  card.push(`${FG_CYAN}[ ] / Alt+- =${RST}   Resize sidebar in Split mode (or drag │ divider)`);
   card.push(`${FG_MAGENTA}?${RST} / ${FG_CYAN}F1${RST}         Help — status icons & all keybindings`);
 
   const startY = Math.max(1, Math.floor((h - card.length) / 2));
@@ -962,8 +1096,8 @@ const HELP_ENTRIES: HelpEntry[] = [
   { kind: "key", keys: "Ctrl+G / F2 / Ctrl+Space", desc: "Toggle focus: Sidebar ↔ Session PTY (Ctrl+Tab, Alt+←→)" },
   { kind: "key", keys: "Alt+↑ / Alt+↓", desc: "Quick-switch previous / next session" },
   { kind: "key", keys: "Alt+N", desc: "New session launcher (any project or directory)" },
-  { kind: "key", keys: "Ctrl+\\", desc: "Toggle fullscreen PTY (Split ↔ Fullscreen)" },
-  { kind: "key", keys: "Alt+- / Alt+=", desc: "Shrink / widen sidebar (or drag │ divider)" },
+  { kind: "key", keys: "Ctrl+\\ / F3", desc: "Swap Full Screen Mode (CC ↔ Session) ↔ Split Screen Mode" },
+  { kind: "key", keys: "Alt+- / Alt+=", desc: "Shrink / widen sidebar in Split mode (or drag │ divider)" },
   { kind: "key", keys: "Shift+PgUp / PgDn", desc: "Scroll active PTY scrollback history" },
   { kind: "key", keys: "Alt+Q", desc: "Detach cleanly (sessions keep running in daemon)" },
   { kind: "blank" },
@@ -972,6 +1106,7 @@ const HELP_ENTRIES: HelpEntry[] = [
   { kind: "key", keys: "Enter / Tab / →", desc: "Open & focus session (or expand/collapse group)" },
   { kind: "key", keys: "/", desc: "Filter by project, title, path, or ID (Esc clear)" },
   { kind: "key", keys: "g", desc: "Toggle Flat aligned ↔ Grouped by project" },
+  { kind: "key", keys: "f", desc: "Swap Full Screen Mode ↔ Split Screen Mode" },
   { kind: "key", keys: "Shift+↑↓ / K J / { }", desc: "Move project group up / down (Grouped mode)" },
   { kind: "key", keys: "n", desc: "Start new session (Tab complete/drill, Ctrl+W up)" },
   { kind: "key", keys: "s / S", desc: "Star/unstar important session (pins to top) / Starred view" },
@@ -1091,6 +1226,7 @@ export type FooterButtonAction =
   | "quick-prev"
   | "quick-next"
   | "new-session"
+  | "toggle-fullscreen"
   | "toggle-star"
   | "hide-or-restore"
   | "toggle-hidden"
@@ -1109,9 +1245,9 @@ export interface FooterButton {
 }
 
 /**
- * Compute clickable/tappable footer buttons for mobile/portrait terminals and fullscreen PTY mode
- * so users can always switch between AGY CC and AGY prompt cleanly without Alt/Ctrl chords.
- * Never hidden by transient `statusMessage` toasts!
+ * Compute clickable/tappable footer buttons for Full Screen Mode (explicit or phone/portrait)
+ * so users can always switch between fullscreen AGY CC, fullscreen Session, and Split Mode
+ * cleanly without needing Alt/Ctrl chords. Never hidden by transient `statusMessage` toasts!
  */
 export function computeFooterButtons(state: {
   layout: LayoutMetrics;
@@ -1122,22 +1258,26 @@ export function computeFooterButtons(state: {
   statusMessage?: string;
 }): FooterButton[] {
   const { layout, focus } = state;
+  const full = layout.isFullscreen;
   const defs: Array<{ action: FooterButtonAction; label: string; accent?: string }> = [];
 
-  if (focus === "help" && (layout.mode === "pty-only" || layout.isNarrow)) {
+  if (focus === "help" && (layout.mode === "pty-only" || full)) {
     defs.push({ action: "toggle-help", label: "[✕ Close]", accent: `${BOLD}${FG_CYAN}` });
-  } else if (focus === "new-session" && layout.isNarrow) {
+  } else if (focus === "new-session" && full) {
     defs.push({ action: "close-overlay", label: "[◀ Back]", accent: `${BOLD}${FG_CYAN}` });
-  } else if (focus === "filter" && layout.isNarrow) {
+  } else if (focus === "filter" && full) {
     defs.push({ action: "confirm-filter", label: "[✓ Done]", accent: `${BOLD}${FG_GREEN}` });
     defs.push({ action: "clear-filter", label: "[✕ Clear]", accent: FG_YELLOW });
-  } else if (focus === "pty" && (layout.mode === "pty-only" || layout.isNarrow)) {
+  } else if (focus === "pty" && (layout.mode === "pty-only" || full)) {
     defs.push({ action: "open-sidebar", label: "[◀ CC]", accent: `${BOLD}${FG_CYAN}` });
     defs.push({ action: "quick-prev", label: "[▲]", accent: FG_TEXT });
     defs.push({ action: "quick-next", label: "[▼]", accent: FG_TEXT });
     defs.push({ action: "new-session", label: "[+]", accent: FG_GREEN });
+    if (layout.canSplit) {
+      defs.push({ action: "toggle-fullscreen", label: "[Split]", accent: FG_PURPLE });
+    }
     defs.push({ action: "toggle-help", label: "[?]", accent: FG_MAGENTA });
-  } else if (focus === "sidebar" && layout.isNarrow) {
+  } else if (focus === "sidebar" && full) {
     if (state.activeSessionId) {
       defs.push({ action: "open-pty", label: "[▶ PTY]", accent: `${BOLD}${FG_GREEN}` });
     }
@@ -1157,6 +1297,9 @@ export function computeFooterButtons(state: {
           : "[Hid]",
       accent: FG_PURPLE,
     });
+    if (layout.canSplit) {
+      defs.push({ action: "toggle-fullscreen", label: "[Split]", accent: FG_CYAN });
+    }
     defs.push({ action: "toggle-help", label: "[?]", accent: FG_MAGENTA });
   } else {
     return [];
@@ -1185,6 +1328,7 @@ function buildFooterLine(state: RenderState): string {
 
   const activeRec = state.items.find((i) => i.session?.id === state.activeSessionId)?.session;
   const permsBadge = state.skipPermissions ? "[skip-perms] " : "";
+  const fullBadge = layout.isFullscreen ? "[FULL] " : "";
   const modeTag = state.showArchived
     ? "HIDDEN"
     : state.showStarredOnly
@@ -1193,8 +1337,8 @@ function buildFooterLine(state: RenderState): string {
         ? "ALL"
         : "INTERACTIVE";
   const rawRight = activeRec
-    ? ` ${permsBadge}${activeRec.folder} · ${truncateDisplay(activeRec.title, 28)} `
-    : ` ${permsBadge}${modeTag} `;
+    ? ` ${permsBadge}${fullBadge}${activeRec.folder} · ${truncateDisplay(activeRec.title, 28)} `
+    : ` ${permsBadge}${fullBadge}${modeTag} `;
 
   const buttons = computeFooterButtons(state);
   if (buttons.length > 0) {
@@ -1224,7 +1368,7 @@ function buildFooterLine(state: RenderState): string {
       activePty && activePty.scrollOffset > 0
         ? ` [SCROLL +${activePty.scrollOffset} | Shift+PgDn]`
         : "";
-    left = ` Ctrl+G / F2 CC | Alt+↑↓ Switch | Alt+N New | Ctrl+\\ Full | F1 Help${scrollTag}`;
+    left = ` Ctrl+G / F2 CC | Alt+↑↓ Switch | Alt+N New | Ctrl+\\ / F3 Full | F1 Help${scrollTag}`;
   } else if (focus === "filter") {
     left = " Type to filter sessions | Enter Confirm | Esc Clear";
   } else if (focus === "new-session") {
@@ -1234,13 +1378,13 @@ function buildFooterLine(state: RenderState): string {
   } else if (state.showArchived) {
     left = " HIDDEN VIEW | ↑↓ Move | Enter Open | Del/u Restore | / Filter | h/Esc Back | ? Help";
   } else if (state.showStarredOnly) {
-    left = " ★ STARRED | ↑↓ Move | Enter Open | s Unstar | g Group | / Filter | S/Esc Back | ? Help";
+    left = " ★ STARRED | ↑↓ Move | Enter Open | s Unstar | g Group | f Full | S/Esc Back | ? Help";
   } else if (state.groupMode === "grouped") {
-    left = " ↑↓ Move | Enter Open | s Star | Shift+↑↓ Reorder | Del Hide | g Flat | n New | ? Help";
+    left = " ↑↓ Move | Enter Open | s Star | Shift+↑↓ Reorder | g Flat | f Full | n New | ? Help";
   } else {
     const starTag = (state.starredCount ?? 0) > 0 ? `S ★(${state.starredCount})` : "S ★";
     const hidTag = state.archivedCount > 0 ? `h Hid(${state.archivedCount})` : "h Hid";
-    left = ` ↑↓ Move | Enter Open | s Star | ${starTag} | Del Hide | ${hidTag} | / Filter | g Group | ? Help`;
+    left = ` ↑↓ Move | Enter Open | s Star | ${starTag} | ${hidTag} | / Filter | g Group | f Full | ? Help`;
   }
 
   const maxRightW = Math.max(0, Math.floor(w * 0.45));

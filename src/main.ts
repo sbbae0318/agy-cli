@@ -24,6 +24,7 @@ import {
   DEFAULT_WEB_PORT,
   type AppOptions,
   type GroupMode,
+  type ViewMode,
 } from "./types.ts";
 import { padLeftDisplay, padRightDisplay } from "./unicode.ts";
 
@@ -42,6 +43,7 @@ export interface UserConfig {
   agyArgs?: string[];
   dangerouslySkipPermissions?: boolean;
   groupMode?: GroupMode;
+  viewMode?: ViewMode;
   sidebarWidth?: number;
   showAll?: boolean;
   pollIntervalMs?: number;
@@ -74,6 +76,11 @@ export function loadUserConfig(configPath: string): UserConfig {
     }
     if (raw.groupMode === "flat" || raw.groupMode === "grouped") {
       cfg.groupMode = raw.groupMode;
+    }
+    if (raw.viewMode === "fullscreen" || raw.viewMode === "split") {
+      cfg.viewMode = raw.viewMode;
+    } else if (typeof raw.fullscreenMode === "boolean") {
+      cfg.viewMode = raw.fullscreenMode ? "fullscreen" : "split";
     }
     if (typeof raw.sidebarWidth === "number" && Number.isFinite(raw.sidebarWidth)) {
       cfg.sidebarWidth = raw.sidebarWidth;
@@ -122,6 +129,8 @@ Options:
   --new <dir>                        Immediately launch a new agy session in <dir> (creates dir if needed)
   --grouped                          Start sidebar grouped by project folder
   --flat                             Start sidebar in flat aligned mode (default)
+  --fullscreen                       Start in Full Screen Mode (AGY CC ↔ Session fullscreen only)
+  --split                            Start in Split Screen Mode (side-by-side CC + Session)
   --sidebar-width <N>                Initial sidebar width in columns (default: 52)
   --all                              Include subagent / workflow conversations
   --starred                          Show starred/important sessions only (or filter --list/--json)
@@ -166,12 +175,12 @@ Keybindings:
   Ctrl+G / Ctrl+Space / F2  Toggle focus between AGY CC Sidebar ↔ Session PTY (Ctrl+Tab also supported)
   Alt+↑ / Alt+↓             Quick-switch to prev/next session from anywhere
   Alt+N                     Open New Session launcher from anywhere (any project or path)
-  Ctrl+\\                    Toggle fullscreen PTY (Split ↔ Fullscreen PTY)
-  Alt+- / Alt+=             Shrink / widen left CC sidebar (or drag │ divider with mouse)
+  Ctrl+\\ / F3               Swap Full Screen Mode (AGY CC ↔ Session fullscreen) ↔ Split Screen Mode
+  Alt+- / Alt+=             Shrink / widen left CC sidebar in Split mode (or drag │ divider)
   Shift+PgUp / PgDn         Scroll right-pane PTY scrollback history
   Alt+Q / q                 Detach cleanly (keeps live sessions running in background daemon)
-  Sidebar: ↑↓/jk Move · Enter/Tab Open · s Star · S Starred · ? Help · Del Hide · u Undo · h Hid · g Group · Shift+↑↓/JK Reorder · n New · x Stop
-  Mobile/Portrait (<100 cols or portrait): Auto fullscreen-only (AGY CC ↔ AGY prompt) · Tap [◀ CC] / [▶ PTY] / bottom bar or Ctrl+G / Ctrl+\
+  Sidebar: ↑↓/jk Move · Enter/Tab Open · f Full/Split · s Star · S Starred · ? Help · Del Hide · u Undo · h Hid · g Group · Shift+↑↓/JK Reorder · n New · x Stop
+  Full Screen Mode (auto on <100 cols/portrait, or toggle via Ctrl+\\/F3/f): Tap [◀ CC] / [▶ PTY] / [Split] or Ctrl+G / F2
 `;
 
 export function parseCliArgs(
@@ -209,6 +218,8 @@ export function parseCliArgs(
 
   const initialWidth =
     cfg.sidebarWidth ?? uiState.sidebarWidth ?? DEFAULT_SIDEBAR_WIDTH;
+  const initialViewMode: ViewMode =
+    cfg.viewMode ?? uiState.viewMode ?? "split";
 
   const opts: AppOptions = {
     agyDataDir: defaultAgyDataDir(),
@@ -218,6 +229,8 @@ export function parseCliArgs(
     agyBin: process.env.AGY_BIN || cfg.agyBin || "agy",
     agyArgs,
     groupMode: cfg.groupMode ?? "flat",
+    viewMode: initialViewMode,
+    viewModeExplicit: false,
     sidebarWidth: Math.max(28, initialWidth),
     showAll: cfg.showAll ?? false,
     pollIntervalMs: Math.max(500, cfg.pollIntervalMs ?? 3000),
@@ -258,6 +271,12 @@ export function parseCliArgs(
       opts.groupMode = "grouped";
     } else if (arg === "--flat") {
       opts.groupMode = "flat";
+    } else if (arg === "--fullscreen" || arg === "--full-screen") {
+      opts.viewMode = "fullscreen";
+      opts.viewModeExplicit = true;
+    } else if (arg === "--split" || arg === "--split-screen") {
+      opts.viewMode = "split";
+      opts.viewModeExplicit = true;
     } else if (arg === "--all") {
       opts.showAll = true;
     } else if (arg === "--archived" || arg === "--hidden") {

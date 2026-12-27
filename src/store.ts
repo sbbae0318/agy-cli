@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, normalize } from "node:path";
-import type { BlockedKind, GroupMode, SessionRecord, SidebarItem } from "./types.ts";
+import type { BlockedKind, GroupMode, SessionRecord, SidebarItem, ViewMode } from "./types.ts";
 
 export interface AnnotationInfo {
   title: string;
@@ -26,6 +26,7 @@ export interface AnnotationInfo {
 
 export interface UiState {
   sidebarWidth?: number;
+  viewMode?: ViewMode;
   readTimes: Record<string, number>;
   recentDirs?: string[];
   archivedIds?: string[];
@@ -336,6 +337,10 @@ export function loadUiState(statePath: string): UiState {
       typeof raw.sidebarWidth === "number" && Number.isFinite(raw.sidebarWidth)
         ? raw.sidebarWidth
         : undefined;
+    const viewMode: ViewMode | undefined =
+      raw.viewMode === "fullscreen" || raw.viewMode === "split"
+        ? raw.viewMode
+        : undefined;
     const recentDirs = Array.isArray(raw.recentDirs)
       ? raw.recentDirs.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
       : undefined;
@@ -369,6 +374,7 @@ export function loadUiState(statePath: string): UiState {
       : undefined;
     return {
       sidebarWidth,
+      viewMode,
       readTimes,
       recentDirs,
       archivedIds,

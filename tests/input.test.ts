@@ -16,7 +16,20 @@ describe("input parser", () => {
       { kind: "global", action: "quick-next", raw: "\x1b\x1b[B" },
     ]);
     expect(parseInputChunk("\x1c")).toEqual([
-      { kind: "global", action: "toggle-sidebar", raw: "\x1c" },
+      { kind: "global", action: "toggle-fullscreen", raw: "\x1c" },
+    ]);
+    // F3 (SS3, CSI, Kitty) swaps between Full Screen Mode and Split Screen Mode
+    expect(parseInputChunk("\x1bOR")).toEqual([
+      { kind: "global", action: "toggle-fullscreen", raw: "\x1bOR" },
+    ]);
+    expect(parseInputChunk("\x1b[13~")).toEqual([
+      { kind: "global", action: "toggle-fullscreen", raw: "\x1b[13~" },
+    ]);
+    expect(parseInputChunk("\x1b[1;1R")).toEqual([
+      { kind: "global", action: "toggle-fullscreen", raw: "\x1b[1;1R" },
+    ]);
+    expect(parseInputChunk("\x1b[57366u")).toEqual([
+      { kind: "global", action: "toggle-fullscreen", raw: "\x1b[57366u" },
     ]);
     expect(parseInputChunk("\x07")).toEqual([
       { kind: "global", action: "toggle-focus", raw: "\x07" },

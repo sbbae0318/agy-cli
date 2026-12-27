@@ -61,6 +61,8 @@ export type FocusTarget = "sidebar" | "pty" | "filter" | "new-session" | "help";
 
 export type LayoutMode = "split" | "list-only" | "pty-only";
 
+export type ViewMode = "split" | "fullscreen";
+
 export type GroupMode = "flat" | "grouped";
 
 export interface SidebarItem {
@@ -100,6 +102,7 @@ export const DEFAULT_SIDEBAR_WIDTH = 52;
 export const DEFAULT_WEB_PORT = 4567;
 export const NARROW_BREAKPOINT_COLS = 100;
 export const PORTRAIT_MAX_COLS = 116;
+export const MIN_SPLIT_COLS = 60;
 
 export interface AppOptions {
   agyDataDir: string;
@@ -109,6 +112,8 @@ export interface AppOptions {
   agyBin: string;
   agyArgs: string[];
   groupMode: GroupMode;
+  viewMode?: ViewMode;
+  viewModeExplicit?: boolean;
   sidebarWidth: number;
   showAll: boolean;
   showArchived?: boolean;
