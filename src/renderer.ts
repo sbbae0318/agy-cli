@@ -799,6 +799,12 @@ function buildRightWelcomeLines(state: RenderState): string[] {
       `${FG_MUTED}Title   : ${titlePrefix}${BOLD}${FG_WHITE}${truncateDisplay(sel.title, w - 16 - (sel.starred ? 2 : 0))}${RST}`
     );
     card.push(`${FG_MUTED}Status  : ${statusLabel}`);
+    if (selPty && typeof selPty.contextPct === "number") {
+      const pct = selPty.contextPct;
+      const ctxCol = pct >= 85 ? `${BOLD}${FG_RED}` : pct >= 70 ? FG_YELLOW : FG_CYAN;
+      const est = selPty.contextEstimated ? "~" : "";
+      card.push(`${FG_MUTED}Context : ${ctxCol}${est}${pct}%${RST}`);
+    }
     card.push(`${FG_MUTED}Path    : ${FG_TEXT}${truncateDisplay(sel.cwd || "(unknown)", w - 16)}${RST}`);
     card.push(
       `${FG_MUTED}Reply   : ${FG_CYAN}${formatLocalTimestamp(sel.lastReplyAtMs)} (${formatRelativeAge(sel.lastReplyAtMs)})${RST}`
@@ -1322,11 +1328,22 @@ export function computeFooterButtons(state: {
   return out;
 }
 
+function formatFooterCtx(pty: PtyRenderView | null): { plain: string; ansi: string } | null {
+  if (!pty || typeof pty.contextPct !== "number" || !Number.isFinite(pty.contextPct)) {
+    return null;
+  }
+  const pct = Math.max(0, Math.min(100, Math.round(pty.contextPct)));
+  const plain = `ctx ${pty.contextEstimated ? "~" : ""}${pct}%`;
+  const color = pct >= 85 ? `${BOLD}${FG_RED}` : pct >= 70 ? FG_YELLOW : FG_CYAN;
+  return { plain, ansi: `${color}${plain}${RST}${BG_FOOTER}` };
+}
+
 function buildFooterLine(state: RenderState): string {
   const { layout, focus, activePty, statusMessage } = state;
   const w = layout.cols;
 
   const activeRec = state.items.find((i) => i.session?.id === state.activeSessionId)?.session;
+  const ctxBadge = formatFooterCtx(activePty);
   const permsBadge = state.skipPermissions ? "[skip-perms] " : "";
   const fullBadge = layout.isFullscreen ? "[FULL] " : "";
   const modeTag = state.showArchived
@@ -1353,6 +1370,20 @@ function buildFooterLine(state: RenderState): string {
         ? `[+${activePty.scrollOffset}] `
         : "";
     const rightAvail = Math.max(0, w - leftCols);
+    if (!statusMessage && focus === "pty" && ctxBadge && rightAvail >= displayWidth(ctxBadge.plain) + 1) {
+      // Pin `ctx N%` in the footer right side so it never gets truncated on mobile!
+      const ctxW = displayWidth(ctxBadge.plain);
+      const innerAvail = rightAvail - 1; // reserve 1 trailing space
+      const restBudget = innerAvail - ctxW - 3; // " · " separator
+      if (restBudget >= 4) {
+        const restPlain = truncateDisplay(scrollTag + rawRight.trim(), restBudget);
+        const usedW = ctxW + 3 + displayWidth(restPlain);
+        const padLeft = " ".repeat(Math.max(0, innerAvail - usedW));
+        return `${BG_FOOTER}${leftAnsi}${padLeft}${ctxBadge.ansi}${FG_MUTED} · ${restPlain} ${RST}`;
+      }
+      const padLeft = " ".repeat(Math.max(0, innerAvail - ctxW));
+      return `${BG_FOOTER}${leftAnsi}${padLeft}${ctxBadge.ansi} ${RST}`;
+    }
     const rightSource = statusMessage ? statusMessage : scrollTag + rawRight.trim();
     const rightText = truncateDisplay(rightSource, Math.max(0, rightAvail - 1));
     const rightStr = rightAvail > 0 ? padLeftDisplay(rightText, rightAvail - 1) + " " : "";
@@ -1388,8 +1419,25 @@ function buildFooterLine(state: RenderState): string {
   }
 
   const maxRightW = Math.max(0, Math.floor(w * 0.45));
-  const right = truncateDisplay(rawRight, maxRightW);
-  const rightW = displayWidth(right);
+  const ctxPrefixPlain = ctxBadge ? `${ctxBadge.plain} · ` : "";
+  const ctxPrefixW = ctxBadge ? displayWidth(ctxPrefixPlain) : 0;
+  let rightAnsi: string;
+  let rightW: number;
+  if (ctxBadge && maxRightW >= displayWidth(ctxBadge.plain) + 2) {
+    const restMax = Math.max(0, maxRightW - ctxPrefixW - 2);
+    if (restMax >= 4) {
+      const restText = truncateDisplay(rawRight.trim(), restMax);
+      rightAnsi = ` ${ctxBadge.ansi}${FG_MUTED} · ${restText} `;
+      rightW = 1 + ctxPrefixW + displayWidth(restText) + 1;
+    } else {
+      rightAnsi = ` ${ctxBadge.ansi} `;
+      rightW = 1 + displayWidth(ctxBadge.plain) + 1;
+    }
+  } else {
+    const right = truncateDisplay(rawRight, maxRightW);
+    rightAnsi = `${FG_MUTED}${right}`;
+    rightW = displayWidth(right);
+  }
   const leftBudget = Math.max(0, w - rightW);
   const leftStr = padRightDisplay(left, leftBudget);
 
@@ -1401,7 +1449,7 @@ function buildFooterLine(state: RenderState): string {
         : state.showStarredOnly
           ? FG_GOLD
           : FG_CYAN;
-  return `${BG_FOOTER}${focusTagColor}${leftStr}${FG_MUTED}${right}${RST}`;
+  return `${BG_FOOTER}${focusTagColor}${leftStr}${rightAnsi}${RST}`;
 }
 
 export class ScreenRenderer {

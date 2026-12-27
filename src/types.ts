@@ -91,6 +91,10 @@ export interface PtyRenderView {
   osc7501ClearedBlockedAtMs?: number;
   bridgeConfirmedIdle?: boolean;
   bridgeUpdatedAtMs?: number;
+  /** Latest context window utilization percentage (0..100) from agy-statusline bridge */
+  contextPct?: number | null;
+  /** True when contextPct is a post-/compact estimate (~N%) */
+  contextEstimated?: boolean;
   isRunning(): boolean;
   getCursorPosition(): { x: number; y: number };
   getMouseTrackingMode(): string;

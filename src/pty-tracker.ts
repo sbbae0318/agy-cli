@@ -21,6 +21,8 @@ export interface PtyBridgeSnapshot {
   runningSubagents: number;
   waitingSubagents: number;
   taskCount: number;
+  contextPct?: number | null;
+  contextEstimated?: boolean;
   /** Epoch milliseconds when snapshot was written */
   tsMs: number;
 }
@@ -106,6 +108,11 @@ export function readPtyBridgeSnapshot(statePath: string): PtyBridgeSnapshot | nu
       typeof raw.taskCount === "number" && Number.isFinite(raw.taskCount)
         ? Math.max(0, Math.floor(raw.taskCount))
         : 0;
+    const contextPct =
+      typeof raw.contextPct === "number" && Number.isFinite(raw.contextPct)
+        ? Math.max(0, Math.min(100, Math.round(raw.contextPct)))
+        : null;
+    const contextEstimated = Boolean(raw.contextEstimated);
     const tsMs = normalizeTsMs(raw.ts, st.mtimeMs);
     return {
       ptyId,
@@ -117,6 +124,8 @@ export function readPtyBridgeSnapshot(statePath: string): PtyBridgeSnapshot | nu
       runningSubagents,
       waitingSubagents,
       taskCount,
+      contextPct,
+      contextEstimated,
       tsMs,
     };
   } catch {

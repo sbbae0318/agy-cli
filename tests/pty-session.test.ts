@@ -180,10 +180,14 @@ describe("PtySession + VT100 renderer integration", () => {
         runningSubagents: 0,
         waitingSubagents: 0,
         taskCount: 0,
+        contextPct: 73,
+        contextEstimated: true,
         tsMs: Date.now() + 5000,
       });
       expect(pty.runState).toBe("blocked");
       expect(pty.blockedKind).toBe("question");
+      expect(pty.contextPct).toBe(73);
+      expect(pty.contextEstimated).toBe(true);
 
       // Transition back to working via OSC 7501 clears blockedKind and records osc7501ClearedBlockedAtMs
       const workDeadline = Date.now() + 3000;

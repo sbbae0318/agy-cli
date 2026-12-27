@@ -32,6 +32,8 @@ export interface PtySummary {
   osc7501ClearedBlockedAtMs?: number;
   bridgeConfirmedIdle?: boolean;
   bridgeUpdatedAtMs?: number;
+  contextPct?: number | null;
+  contextEstimated?: boolean;
 }
 
 export interface PtyFrameData {
@@ -165,6 +167,8 @@ export class RemotePtyProxy implements PtyRenderView {
   osc7501ClearedBlockedAtMs: number;
   bridgeConfirmedIdle: boolean;
   bridgeUpdatedAtMs: number;
+  contextPct: number | null;
+  contextEstimated: boolean;
   cols: number;
   rows: number;
   private mouseTrackingMode: string;
@@ -188,6 +192,8 @@ export class RemotePtyProxy implements PtyRenderView {
     this.osc7501ClearedBlockedAtMs = summary.osc7501ClearedBlockedAtMs ?? 0;
     this.bridgeConfirmedIdle = Boolean(summary.bridgeConfirmedIdle);
     this.bridgeUpdatedAtMs = summary.bridgeUpdatedAtMs ?? 0;
+    this.contextPct = typeof summary.contextPct === "number" ? summary.contextPct : null;
+    this.contextEstimated = Boolean(summary.contextEstimated);
     this.cols = summary.cols;
     this.rows = summary.rows;
     this.mouseTrackingMode = summary.mouseTrackingMode;
@@ -209,6 +215,8 @@ export class RemotePtyProxy implements PtyRenderView {
     this.osc7501ClearedBlockedAtMs = summary.osc7501ClearedBlockedAtMs ?? 0;
     this.bridgeConfirmedIdle = Boolean(summary.bridgeConfirmedIdle);
     this.bridgeUpdatedAtMs = summary.bridgeUpdatedAtMs ?? 0;
+    this.contextPct = typeof summary.contextPct === "number" ? summary.contextPct : null;
+    this.contextEstimated = Boolean(summary.contextEstimated);
     this.cols = summary.cols;
     this.rows = summary.rows;
     this.mouseTrackingMode = summary.mouseTrackingMode;

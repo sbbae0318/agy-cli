@@ -121,6 +121,8 @@ export class PtySession implements PtyRenderView {
   /** Latest statusLine bridge confirmation metadata */
   bridgeConfirmedIdle = false;
   bridgeUpdatedAtMs = 0;
+  contextPct: number | null = null;
+  contextEstimated = false;
   /** Lightweight file-stat cache for throttled bridge polling */
   lastBridgeCheckAtMs = 0;
   lastBridgeMtimeMs = 0;
@@ -379,6 +381,15 @@ export class PtySession implements PtyRenderView {
     }
     if (snap.tsMs > this.bridgeUpdatedAtMs) {
       this.bridgeUpdatedAtMs = snap.tsMs;
+    }
+    if (snap.contextPct !== undefined) {
+      const nextPct = snap.contextPct;
+      const nextEst = Boolean(snap.contextEstimated);
+      if (this.contextPct !== nextPct || this.contextEstimated !== nextEst) {
+        this.contextPct = nextPct;
+        this.contextEstimated = nextEst;
+        changed = true;
+      }
     }
 
     const mapped = bridgeSnapshotToRunState(snap);

@@ -279,6 +279,9 @@ export const WEB_UI_HTML = `<!doctype html>
   .badge-dir { color: var(--cyan); }
   .badge-question { color: var(--magenta); border: 1px solid #f778ba66; }
   .badge-blocked { color: var(--red); border: 1px solid #f8514966; }
+  .badge-ctx { color: var(--cyan); border: 1px solid #58a6ff55; font-weight: 700; }
+  .badge-ctx-warn { color: var(--yellow); border: 1px solid #d2992288; font-weight: 700; }
+  .badge-ctx-danger { color: var(--red); border: 1px solid #f8514988; font-weight: 800; }
   .help-body { padding: 12px 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; font-size: 12.5px; }
   .help-sec h4 { margin: 0 0 8px; font-size: 11.5px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--purple); }
   .help-grid { display: flex; flex-direction: column; gap: 6px; }
@@ -366,6 +369,7 @@ export const WEB_UI_HTML = `<!doctype html>
         <div id="top-sub" class="top-sub">Select a session or tap + New</div>
       </div>
       <div class="top-right">
+        <span id="top-ctx" class="badge badge-ctx" style="display:none" title="Context window usage"></span>
         <button id="btn-prev" class="btn" title="Previous session">◀</button>
         <button id="btn-next" class="btn" title="Next session">▶</button>
         <button id="btn-top-new" class="btn btn-accent" title="New session">+</button>
@@ -1124,11 +1128,21 @@ export const WEB_UI_HTML = `<!doctype html>
           : "";
       $("top-title").textContent = (rec.starred ? "★ " : "") + ((rec.isNewTemp && pty && pty.liveTitle) ? pty.liveTitle : rec.title);
       $("top-sub").textContent = (rec.folder || "~") + (rec.cwd ? " · " + rec.cwd : "") + waitTag;
+      const ctxEl = $("top-ctx");
+      if (pty && typeof pty.contextPct === "number") {
+        const pct = Math.max(0, Math.min(100, Math.round(pty.contextPct)));
+        ctxEl.textContent = "ctx " + (pty.contextEstimated ? "~" : "") + pct + "%";
+        ctxEl.className = "badge " + (pct >= 85 ? "badge-ctx-danger" : pct >= 70 ? "badge-ctx-warn" : "badge-ctx");
+        ctxEl.style.display = "inline-flex";
+      } else {
+        ctxEl.style.display = "none";
+      }
       $("btn-stop").style.display = pty && pty.runState !== "exited" ? "inline-flex" : "none";
     } else {
       elWelcome.style.display = "flex";
       elTerm.style.display = "none";
       $("btn-close-cc").classList.remove("show");
+      $("top-ctx").style.display = "none";
       $("top-title").textContent = "AGY Command Center";
       $("top-sub").textContent = "Select a session or tap + New";
       $("btn-stop").style.display = "none";

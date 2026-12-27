@@ -393,6 +393,8 @@ export class AgyDaemon {
       osc7501ClearedBlockedAtMs: pty.osc7501ClearedBlockedAtMs,
       bridgeConfirmedIdle: pty.bridgeConfirmedIdle,
       bridgeUpdatedAtMs: pty.bridgeUpdatedAtMs,
+      contextPct: pty.contextPct,
+      contextEstimated: pty.contextEstimated,
     };
   }
 
@@ -1092,7 +1094,7 @@ export class AgyDaemon {
             }, 300);
           }
         }
-        const sig = `${pty.runState}|${pty.blockedKind}|${pty.liveTitle}|${pty.unread}|${pty.scrollOffset}|${pty.bridgeConfirmedIdle ? 1 : 0}`;
+        const sig = `${pty.runState}|${pty.blockedKind}|${pty.liveTitle}|${pty.unread}|${pty.scrollOffset}|${pty.bridgeConfirmedIdle ? 1 : 0}|${pty.contextPct ?? ""}|${pty.contextEstimated ? 1 : 0}`;
         if (this.lastPtySummarySig.get(sessionId) !== sig) {
           this.lastPtySummarySig.set(sessionId, sig);
           this.broadcastState();

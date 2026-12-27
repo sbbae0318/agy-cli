@@ -676,4 +676,105 @@ describe("Stage 1: mobile responsive layout & HTML terminal renderer", () => {
     expect(tinyTrySplit.effectiveMode).toBe("fullscreen");
     expect(tinyTrySplit.reason).toContain("min 60 cols");
   });
+
+  test("ScreenRenderer pins live ctx N% cleanly in mobile fullscreen and desktop split footers without overflow", () => {
+    const now = Date.now();
+    const sess: SessionRecord = {
+      id: "s-ctx",
+      rawTitle: "Long Mobile Context Test",
+      title: "Long Mobile Context Test",
+      preview: "",
+      cwd: "/tmp/demo",
+      folder: "demo",
+      updatedAtMs: now,
+      lastReplyAtMs: now,
+      lastReadAtMs: now,
+      stepCount: 5,
+      pinned: false,
+      archived: false,
+      starred: false,
+      markedUnread: false,
+      dbStatus: "CASCADE_RUN_STATUS_IDLE",
+      notFullyIdle: false,
+      activeSubagentCount: 0,
+      isInteractive: true,
+    };
+    const pty: PtyRenderView = {
+      key: "s-ctx",
+      cwd: "/tmp/demo",
+      runState: "idle",
+      liveTitle: "",
+      unread: false,
+      cursorVisible: true,
+      scrollOffset: 0,
+      exitCode: null,
+      contextPct: 86,
+      contextEstimated: false,
+      isRunning: () => true,
+      getCursorPosition: () => ({ x: 0, y: 0 }),
+      getMouseTrackingMode: () => "none",
+      isBracketedPasteMode: () => false,
+      renderRow: (_y, w) => " ".repeat(w),
+    };
+
+    const renderFooter = (cols: number, focus: "pty" | "sidebar", viewMode: "fullscreen" | "split"): string => {
+      const renderer = new ScreenRenderer();
+      const layout = computeLayout(cols, 14, "split", 44, focus, viewMode);
+      let raw = "";
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = ((chunk: string | Uint8Array) => {
+        raw += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+        return true;
+      }) as typeof process.stdout.write;
+      try {
+        renderer.render({
+          layout,
+          focus,
+          groupMode: "flat",
+          items: [{ kind: "session", session: sess }],
+          selectedIndex: 0,
+          scrollTop: 0,
+          activeSessionId: "s-ctx",
+          activePty: pty,
+          livePtys: new Map([["s-ctx", pty]]),
+          filterQuery: "",
+          showAll: false,
+          showArchived: false,
+          archivedCount: 0,
+          skipPermissions: false,
+          draggingDivider: false,
+          statusMessage: "",
+          spinnerFrame: 0,
+          newSessionCandidates: [],
+          newSessionIndex: 0,
+          newSessionScrollTop: 0,
+          newSessionQuery: "",
+          newSessionCursor: 0,
+          newSessionStatusHint: "",
+        });
+      } finally {
+        process.stdout.write = origWrite;
+      }
+      const stripped = raw.replace(/\x1b\[\?2026[hl]|\x1b\[\?25[hl]/g, "");
+      const rows = stripped
+        .split(/\x1b\[\d+;1H/)
+        .filter((p) => p.length > 0)
+        .map((p) => stripAnsi(p));
+      for (const r of rows) expect(displayWidth(r)).toBe(cols);
+      return rows[rows.length - 1]!;
+    };
+
+    // Mobile portrait (36 cols & 48 cols) fullscreen PTY footer pins `ctx 86%` without clipping
+    const f36 = renderFooter(36, "pty", "fullscreen");
+    expect(f36).toContain("[◀ CC]");
+    expect(f36).toContain("ctx 86%");
+
+    const f48 = renderFooter(48, "pty", "fullscreen");
+    expect(f48).toContain("[◀ CC]");
+    expect(f48).toContain("ctx 86%");
+
+    // Desktop split (120 cols) footer also shows `ctx 86%` cleanly
+    const f120 = renderFooter(120, "pty", "split");
+    expect(f120).toContain("ctx 86%");
+  });
 });
