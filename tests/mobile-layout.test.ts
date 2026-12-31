@@ -466,19 +466,27 @@ describe("Stage 1: mobile responsive layout & HTML terminal renderer", () => {
       expect(displayWidth(r)).toBe(120);
     }
 
-    // Scrolled to bottom — shows Sidebar items (incl. s / S) & CLI Commands
+    // Scrolled to middle & bottom — shows mobile-friendly global/sidebar keys & CLI Commands
     const desktopLayout = computeLayout(120, 24, "split", 52, "help");
     const metrics = computeHelpMetrics(desktopLayout);
     const maxScroll = Math.max(0, getHelpTotalLines() - metrics.bodyVisibleRows);
     expect(maxScroll).toBeGreaterThan(0);
-    const desktopMid = captureHelp(120, 24, "split", Math.max(0, maxScroll - 2));
-    expect(desktopMid.join("\n")).toContain("SIDEBAR KEYBINDINGS");
+    const desktopMid = captureHelp(120, 24, "split", Math.floor(maxScroll / 2));
+    const midText = desktopMid.join("\n");
+    expect(midText).toContain("Ctrl+F");
+    expect(midText).toContain("Ctrl+X");
+    expect(midText).toContain("SIDEBAR KEYBINDINGS");
     const desktopBottom = captureHelp(120, 24, "split", maxScroll);
     const bottomText = desktopBottom.join("\n");
     expect(bottomText).toContain("s / S");
-    expect(bottomText).toContain("Delete");
+    expect(bottomText).toContain("Z (Shift+z)");
+    expect(bottomText).toContain("- / = / 0");
     expect(bottomText).toContain("CLI COMMANDS");
     expect(bottomText).toContain("agy-cc help");
+    const allHelpText = [topText, midText, bottomText].join("\n");
+    for (const legacy of ["F1", "F2", "F3", "Delete", "Ctrl+\\", "Shift+PgUp", "Shift+↑"]) {
+      expect(allHelpText).not.toContain(legacy);
+    }
     for (const r of desktopBottom) {
       expect(displayWidth(r)).toBe(120);
     }
@@ -776,5 +784,92 @@ describe("Stage 1: mobile responsive layout & HTML terminal renderer", () => {
     // Desktop split (120 cols) footer also shows `ctx 86%` cleanly
     const f120 = renderFooter(120, "pty", "split");
     expect(f120).toContain("ctx 86%");
+    expect(f120).toContain("Ctrl+F Full");
+    expect(f120).toContain("Ctrl+X More");
+    expect(f120).not.toContain("F1");
+    expect(f120).not.toContain("F2");
+    expect(f120).not.toContain("F3");
+  });
+
+  test("ScreenRenderer displays live Ctrl+X leader guide and PTY scroll-repeat footer across mobile and desktop widths", () => {
+    const pty: PtyRenderView = {
+      key: "s-scr",
+      cwd: "/tmp/demo",
+      runState: "idle",
+      liveTitle: "",
+      unread: false,
+      cursorVisible: true,
+      scrollOffset: 12,
+      exitCode: null,
+      contextPct: 42,
+      contextEstimated: false,
+      isRunning: () => true,
+      getCursorPosition: () => ({ x: 0, y: 0 }),
+      getMouseTrackingMode: () => "none",
+      isBracketedPasteMode: () => false,
+      renderRow: (_y, w) => " ".repeat(w),
+    };
+
+    const renderBar = (
+      cols: number,
+      opts: { leaderActive?: boolean; ptyScrollMode?: boolean }
+    ): string => {
+      const renderer = new ScreenRenderer();
+      const layout = computeLayout(cols, 14, "split", 44, "pty", cols < 60 ? "fullscreen" : "split");
+      let raw = "";
+      const origWrite = process.stdout.write.bind(process.stdout);
+      process.stdout.write = ((chunk: string | Uint8Array) => {
+        raw += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+        return true;
+      }) as typeof process.stdout.write;
+      try {
+        renderer.render({
+          layout,
+          focus: "pty",
+          groupMode: "flat",
+          items: [],
+          selectedIndex: 0,
+          scrollTop: 0,
+          activeSessionId: "s-scr",
+          activePty: pty,
+          livePtys: new Map([["s-scr", pty]]),
+          filterQuery: "",
+          showAll: false,
+          showArchived: false,
+          archivedCount: 0,
+          skipPermissions: false,
+          draggingDivider: false,
+          statusMessage: "",
+          spinnerFrame: 0,
+          newSessionCandidates: [],
+          newSessionIndex: 0,
+          newSessionScrollTop: 0,
+          newSessionQuery: "",
+          newSessionCursor: 0,
+          newSessionStatusHint: "",
+          leaderActive: opts.leaderActive,
+          ptyScrollMode: opts.ptyScrollMode,
+        });
+      } finally {
+        process.stdout.write = origWrite;
+      }
+      const stripped = raw.replace(/\x1b\[\?2026[hl]|\x1b\[\?25[hl]/g, "");
+      const rows = stripped
+        .split(/\x1b\[\d+;1H/)
+        .filter((p) => p.length > 0)
+        .map((p) => stripAnsi(p));
+      for (const r of rows) expect(displayWidth(r)).toBe(cols);
+      return rows[rows.length - 1]!;
+    };
+
+    for (const cols of [36, 64, 120]) {
+      const leaderBar = renderBar(cols, { leaderActive: true });
+      expect(leaderBar).toContain("^X:");
+      expect(leaderBar).toContain("u/d");
+      const scrollBar = renderBar(cols, { ptyScrollMode: true });
+      expect(scrollBar).toContain("SCROLL");
+      expect(scrollBar).toContain("12");
+    }
+    expect(renderBar(120, { ptyScrollMode: true })).toContain("ctx 42%");
   });
 });

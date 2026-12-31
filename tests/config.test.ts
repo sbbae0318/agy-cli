@@ -104,10 +104,15 @@ describe("CLI args and user config", () => {
     expect(HELP_TEXT).toContain("--split");
     expect(HELP_TEXT).toContain("--starred");
     expect(HELP_TEXT).toContain("s Star");
-    expect(HELP_TEXT).toContain("Del Hide");
-    expect(HELP_TEXT).toContain("Ctrl+\\ / F3");
-    expect(HELP_TEXT).toContain("F1 / Alt+?");
+    expect(HELP_TEXT).toContain("Z Hide");
+    expect(HELP_TEXT).toContain("Ctrl+F");
+    expect(HELP_TEXT).toContain("Ctrl+P / Ctrl+N");
+    expect(HELP_TEXT).toContain("Ctrl+T");
+    expect(HELP_TEXT).toContain("Ctrl+X → h / ?");
     expect(HELP_TEXT).toContain("? Help");
+    for (const legacy of ["F1", "F2", "F3", "Del Hide", "Ctrl+\\", "Shift+PgUp", "Shift+↑"]) {
+      expect(HELP_TEXT).not.toContain(legacy);
+    }
   });
 
   test("supports --fullscreen / --split CLI flags, config viewMode, and state.json viewMode persistence", () => {

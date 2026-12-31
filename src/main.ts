@@ -118,7 +118,7 @@ Usage:
   agy-cc status | kill | help
 
 Daemon & Background Sessions:
-  By default, agy-cc runs a lightweight background daemon so pressing q / Alt+Q
+  By default, agy-cc runs a lightweight background daemon so pressing q / Ctrl+X q
   detaches cleanly while live agy sessions KEEP RUNNING in the background.
   Run 'agy-cc' again to reattach instantly, or 'agy-cc --kill' to stop all sessions.
 
@@ -170,17 +170,18 @@ Status Icons:
   *   (left)    Currently open active session in the right pane
   REP / RD      Time since last agent reply / time since you last viewed the session
 
-Keybindings:
-  F1 / Alt+?                Toggle interactive Help overlay (status icons & keybindings)
-  Ctrl+G / Ctrl+Space / F2  Toggle focus between AGY CC Sidebar ↔ Session PTY (Ctrl+Tab also supported)
-  Alt+↑ / Alt+↓             Quick-switch to prev/next session from anywhere
-  Alt+N                     Open New Session launcher from anywhere (any project or path)
-  Ctrl+\\ / F3               Swap Full Screen Mode (AGY CC ↔ Session fullscreen) ↔ Split Screen Mode
-  Alt+- / Alt+=             Shrink / widen left CC sidebar in Split mode (or drag │ divider)
-  Shift+PgUp / PgDn         Scroll right-pane PTY scrollback history
-  Alt+Q / q                 Detach cleanly (keeps live sessions running in background daemon)
-  Sidebar: ↑↓/jk Move · Enter/Tab Open · f Full/Split · s Star · S Starred · ? Help · Del Hide · u Undo · h Hid · g Group · Shift+↑↓/JK Reorder · n New · x Stop
-  Full Screen Mode (auto on <100 cols/portrait, or toggle via Ctrl+\\/F3/f): Tap [◀ CC] / [▶ PTY] / [Split] or Ctrl+G / F2
+Keybindings (Termux Extra Keys + Mobile & Desktop Keyboard friendly):
+  Ctrl+G                    Toggle focus between AGY CC Sidebar ↔ Session PTY (Alt+←→ also supported)
+  Ctrl+F                    Swap Full Screen Mode (AGY CC ↔ Session fullscreen) ↔ Split Screen Mode
+  Ctrl+P / Ctrl+N           Quick-switch to prev/next session from anywhere (Alt+↑↓ also supported)
+  Ctrl+T                    Open New Session launcher from anywhere (any project or path)
+  Ctrl+X → h / ?            Toggle interactive Help overlay (status icons & keybindings)
+  Ctrl+X → u / d            Scroll active PTY scrollback (u/d/↑↓/PgUp/PgDn repeat; 0/Esc/Enter/q done)
+  Ctrl+X → - / = / 0        Shrink / widen / reset left CC sidebar in Split mode (or drag │ divider)
+  Ctrl+X → q                Detach cleanly (keeps live sessions running in background daemon)
+  Ctrl+X → g / Ctrl+X       Pass literal Ctrl+G or Ctrl+X through to active agy PTY
+  Sidebar: ↑↓/jk/Ctrl+U D Move · Enter/Tab Open · f Full/Split · s Star · S Starred · Z Hide · u Undo · h Hid · g Group · K/J Reorder · n New · x Stop · -/=/0 Width · ? Help · q Detach
+  Full Screen Mode (auto on <100 cols/portrait, or toggle via Ctrl+F / f): Tap [◀ CC] / [▶ PTY] / [Split] or Ctrl+G
 `;
 
 export function parseCliArgs(

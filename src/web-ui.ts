@@ -343,7 +343,7 @@ export const WEB_UI_HTML = `<!doctype html>
       </div>
       <div class="sb-actions">
         <button id="btn-close-cc" class="btn btn-accent mobile-back-btn" title="Return to active AGY session">▶ PTY</button>
-        <button id="btn-sb-view-mode" class="btn view-mode-btn" title="Swap Full Screen Mode ↔ Split Screen Mode (F3)">⛶ Full</button>
+        <button id="btn-sb-view-mode" class="btn view-mode-btn" title="Swap Full Screen Mode ↔ Split Screen Mode (Alt+F)">⛶ Full</button>
         <button id="btn-help" class="btn" title="Help — Status icons &amp; shortcuts (?)">?</button>
         <button id="btn-refresh" class="btn" title="Refresh">↻</button>
         <button id="btn-new" class="btn btn-primary" title="New session">+ New</button>
@@ -374,7 +374,7 @@ export const WEB_UI_HTML = `<!doctype html>
         <button id="btn-next" class="btn" title="Next session">▶</button>
         <button id="btn-top-new" class="btn btn-accent" title="New session">+</button>
         <button id="btn-stop" class="btn btn-danger" title="Stop running PTY" style="display:none">■</button>
-        <button id="btn-view-mode" class="btn view-mode-btn" title="Swap Full Screen Mode ↔ Split Screen Mode (F3)">⛶ Full</button>
+        <button id="btn-view-mode" class="btn view-mode-btn" title="Swap Full Screen Mode ↔ Split Screen Mode (Alt+F)">⛶ Full</button>
         <button id="btn-mode" class="btn" title="Toggle Prompt Bar / Direct Terminal Keyboard">⌨</button>
         <button id="btn-top-help" class="btn" title="Help — Status icons &amp; shortcuts">?</button>
       </div>
@@ -467,23 +467,25 @@ export const WEB_UI_HTML = `<!doctype html>
       <div class="help-sec">
         <h4>TUI Global Shortcuts</h4>
         <div class="help-grid">
-          <div class="help-item"><span class="help-key">F1 / Alt+?</span><span class="help-desc">Toggle Help overlay anywhere (<code>?</code> in Sidebar)</span></div>
-          <div class="help-item"><span class="help-key">Ctrl+G / F2 / Ctrl+Space</span><span class="help-desc">Toggle focus between Sidebar and Session PTY</span></div>
-          <div class="help-item"><span class="help-key">Alt+↑ / Alt+↓</span><span class="help-desc">Quick-switch previous / next session</span></div>
-          <div class="help-item"><span class="help-key">Alt+N</span><span class="help-desc">Start new session in any project or directory</span></div>
-          <div class="help-item"><span class="help-key">Ctrl+\\ / F3 / f</span><span class="help-desc">Swap Full Screen Mode (CC ↔ Session fullscreen) ↔ Split Screen Mode</span></div>
-          <div class="help-item"><span class="help-key">Alt+- / Alt+=</span><span class="help-desc">Resize sidebar (or drag divider)</span></div>
-          <div class="help-item"><span class="help-key">Shift+PgUp / PgDn</span><span class="help-desc">Scroll PTY scrollback history</span></div>
-          <div class="help-item"><span class="help-key">Alt+Q / q</span><span class="help-desc">Detach cleanly (live sessions stay running in daemon)</span></div>
+          <div class="help-item"><span class="help-key">Ctrl+G</span><span class="help-desc">Toggle focus between Sidebar and Session PTY (<code>Alt+←→</code> also works)</span></div>
+          <div class="help-item"><span class="help-key">Ctrl+F / f</span><span class="help-desc">Swap Full Screen Mode (CC ↔ Session fullscreen) ↔ Split Screen Mode</span></div>
+          <div class="help-item"><span class="help-key">Ctrl+P / Ctrl+N</span><span class="help-desc">Quick-switch previous / next session (<code>Alt+↑↓</code> also works)</span></div>
+          <div class="help-item"><span class="help-key">Ctrl+T</span><span class="help-desc">Start new session in any project or directory</span></div>
+          <div class="help-item"><span class="help-key">Ctrl+X → h / ?</span><span class="help-desc">Toggle Help overlay anywhere (<code>?</code> in Sidebar)</span></div>
+          <div class="help-item"><span class="help-key">Ctrl+X → u / d</span><span class="help-desc">Scroll PTY scrollback (<code>u/d/↑↓/PgUp/PgDn</code> repeat; <code>0/Esc</code> bottom)</span></div>
+          <div class="help-item"><span class="help-key">Ctrl+X → - / = / 0</span><span class="help-desc">Shrink / widen / reset sidebar (or drag divider)</span></div>
+          <div class="help-item"><span class="help-key">Ctrl+X → q</span><span class="help-desc">Detach cleanly (live sessions stay running in daemon)</span></div>
+          <div class="help-item"><span class="help-key">Ctrl+X → g / ^X</span><span class="help-desc">Pass literal <code>Ctrl+G</code> or <code>Ctrl+X</code> through to active <code>agy</code> PTY</span></div>
         </div>
       </div>
       <div class="help-sec">
         <h4>TUI Sidebar &amp; CLI</h4>
         <div class="help-grid">
-          <div class="help-item"><span class="help-key">↑↓ / jk / Enter</span><span class="help-desc">Navigate and open session (or toggle project group)</span></div>
-          <div class="help-item"><span class="help-key">/ · g · Shift+↑↓</span><span class="help-desc">Filter · Flat/Grouped · Reorder project group</span></div>
+          <div class="help-item"><span class="help-key">↑↓ / jk / Ctrl+U D</span><span class="help-desc">Navigate / half-page scroll · <code>Enter</code>/<code>Tab</code> open (or toggle group)</span></div>
+          <div class="help-item"><span class="help-key">/ · g · K / J</span><span class="help-desc">Filter · Flat/Grouped · Reorder project group</span></div>
           <div class="help-item"><span class="help-key">s · S</span><span class="help-desc">Star/unstar important session · Filter starred only</span></div>
-          <div class="help-item"><span class="help-key">Delete · u · h · x</span><span class="help-desc">Hide · Undo · Hidden view · Stop running PTY</span></div>
+          <div class="help-item"><span class="help-key">Z · u · h · x</span><span class="help-desc">Hide (<code>Shift+z</code>) · Undo · Hidden view · Stop running PTY</span></div>
+          <div class="help-item"><span class="help-key">- · = · 0</span><span class="help-desc">Shrink / widen / reset sidebar width (Split mode)</span></div>
           <div class="help-item"><span class="help-key">agy-cc help</span><span class="help-desc">Print status icons, keybindings &amp; CLI options in terminal</span></div>
         </div>
       </div>
@@ -561,8 +563,8 @@ export const WEB_UI_HTML = `<!doctype html>
     elApp.classList.toggle("fullscreen-mode", full);
     const label = full ? "◫ Split" : "⛶ Full";
     const tip = full
-      ? "Swap to Split Screen Mode (F3)"
-      : "Swap to Full Screen Mode — AGY CC ↔ Session fullscreen only (F3)";
+      ? "Swap to Split Screen Mode (Alt+F)"
+      : "Swap to Full Screen Mode — AGY CC ↔ Session fullscreen only (Alt+F)";
     for (const id of ["btn-view-mode", "btn-sb-view-mode"]) {
       const b = $(id);
       if (!b) continue;
@@ -1395,12 +1397,7 @@ export const WEB_UI_HTML = `<!doctype html>
   $("btn-help-close").onclick = closeHelpModal;
   elHelpModal.addEventListener("click", (e) => { if (e.target === elHelpModal) closeHelpModal(); });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "F1") {
-      e.preventDefault();
-      toggleHelpModal();
-      return;
-    }
-    if (e.key === "F3") {
+    if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === "f") {
       e.preventDefault();
       toggleViewMode();
       return;

@@ -8,7 +8,13 @@ import {
   type DaemonWebInfo,
   type PtyFrameData,
 } from "./daemon-protocol.ts";
-import { parseInputChunk, translateSgrMouse, type KeyEvent } from "./input.ts";
+import {
+  parseInputChunk,
+  resolveLeaderEvent,
+  resolveScrollModeEvent,
+  translateSgrMouse,
+  type KeyEvent,
+} from "./input.ts";
 import { PtySession } from "./pty-session.ts";
 import { defaultPtyStateDir, planPtyRebindings } from "./pty-tracker.ts";
 import {
@@ -120,6 +126,11 @@ export class CommandCenterApp {
   // Interactive Help modal state
   private helpScrollTop = 0;
   private helpReturnFocus: "sidebar" | "pty" = "sidebar";
+
+  // Ctrl+X leader prefix & PTY scroll-repeat mode state
+  private leaderActive = false;
+  private leaderTimer: ReturnType<typeof setTimeout> | null = null;
+  private ptyScrollMode = false;
   private tempSessionMeta = new Map<
     string,
     { cwd: string; createdAtMs: number; knownIdsAtLaunch: Set<string> }
@@ -229,8 +240,8 @@ export class CommandCenterApp {
     this.onResize();
     this.flashStatus(
       res.effectiveMode === "fullscreen"
-        ? "Full Screen Mode — AGY CC ↔ Session fullscreen (Ctrl+\\ or F3 for Split)"
-        : "Split Screen Mode (Ctrl+\\ or F3 for Full Screen)"
+        ? "Full Screen Mode — AGY CC ↔ Session fullscreen (Ctrl+F for Split)"
+        : "Split Screen Mode (Ctrl+F for Full Screen)"
     );
     return true;
   }
@@ -443,6 +454,7 @@ export class CommandCenterApp {
           this.activeSessionId = payload.lastActiveSessionId;
         } else {
           this.activeSessionId = null;
+          this.ptyScrollMode = false;
           if (this.focus === "pty") {
             this.focus = "sidebar";
             if (!this.isFullscreenActive() && this.layoutMode === "pty-only") {
@@ -579,12 +591,184 @@ export class CommandCenterApp {
     }
   };
 
+  private clearLeader(): void {
+    const wasActive = this.leaderActive;
+    if (this.leaderTimer) {
+      clearTimeout(this.leaderTimer);
+      this.leaderTimer = null;
+    }
+    this.leaderActive = false;
+    if (wasActive) {
+      this.scheduleRender();
+    }
+  }
+
+  private enterLeader(): void {
+    this.ptyScrollMode = false;
+    this.leaderActive = true;
+    if (this.leaderTimer) clearTimeout(this.leaderTimer);
+    this.leaderTimer = setTimeout(() => {
+      this.leaderTimer = null;
+      if (this.leaderActive) {
+        this.leaderActive = false;
+        this.scheduleRender();
+      }
+    }, 2500);
+    this.scheduleRender();
+  }
+
+  private exitPtyScrollMode(jumpBottom: boolean): void {
+    this.ptyScrollMode = false;
+    if (jumpBottom) {
+      this.scrollActivePty(-100000);
+    }
+    this.scheduleRender();
+  }
+
   private handleEvent(ev: KeyEvent): void {
+    // 0a. Active Ctrl+X leader prefix intercepts the next key
+    if (this.leaderActive) {
+      if (
+        ev.kind === "mouse" &&
+        ev.button === 0 &&
+        !ev.release &&
+        ev.y === this.getLayout().rows
+      ) {
+        this.clearLeader();
+        return;
+      }
+      const res = resolveLeaderEvent(ev);
+      this.clearLeader();
+      if (res.kind === "cancel") {
+        if (res.silent) {
+          this.scheduleRender();
+        } else {
+          this.flashStatus("Cancelled ^X");
+        }
+        return;
+      }
+      if (res.kind === "passthrough") {
+        if (this.focus === "pty" && this.getActivePty()) {
+          this.sendActivePtyInput(res.data);
+          this.scheduleRender();
+        } else {
+          this.flashStatus("No active PTY for passthrough");
+        }
+        return;
+      }
+      if (res.kind === "action") {
+        switch (res.action) {
+          case "toggle-help":
+            this.toggleHelpModal();
+            return;
+          case "scroll-up":
+            if (this.focus === "help") {
+              this.scrollHelpBy(-6);
+            } else if (this.getActivePty()) {
+              this.scrollActivePty(6);
+              if (this.focus === "pty") {
+                this.ptyScrollMode = true;
+              }
+              this.scheduleRender();
+            } else {
+              this.scheduleRender();
+            }
+            return;
+          case "scroll-down":
+            if (this.focus === "help") {
+              this.scrollHelpBy(6);
+            } else if (this.getActivePty()) {
+              this.scrollActivePty(-6);
+              if (this.focus === "pty") {
+                this.ptyScrollMode = true;
+              }
+              this.scheduleRender();
+            } else {
+              this.scheduleRender();
+            }
+            return;
+          case "resize-shrink":
+            this.resizeSidebarBy(-4);
+            return;
+          case "resize-grow":
+            this.resizeSidebarBy(4);
+            return;
+          case "resize-reset":
+            if (this.isFullscreenActive()) {
+              this.flashStatus("Switch to Split mode (Ctrl+F) to resize sidebar");
+            } else {
+              this.setSidebarWidth(DEFAULT_SIDEBAR_WIDTH, true);
+              this.flashStatus(`Sidebar width reset: ${this.opts.sidebarWidth} cols`);
+            }
+            return;
+          case "quit":
+            this.quit();
+            return;
+          case "toggle-fullscreen":
+            this.toggleFullscreenMode();
+            return;
+          case "new-session":
+            if (this.focus === "new-session") {
+              this.closeNewSessionModal();
+            } else {
+              this.openNewSessionModal();
+            }
+            return;
+          case "quick-prev":
+            if (this.focus === "new-session") this.moveNewSessionSelection(-1);
+            else if (this.focus === "help") this.scrollHelpBy(-1);
+            else this.quickSwitchSession(-1);
+            return;
+          case "quick-next":
+            if (this.focus === "new-session") this.moveNewSessionSelection(1);
+            else if (this.focus === "help") this.scrollHelpBy(1);
+            else this.quickSwitchSession(1);
+            return;
+        }
+      }
+      // res.kind === "delegate" -> fall through to normal global / mouse handling
+    }
+
+    // 0b. Active PTY scroll-repeat mode (entered via Ctrl+X -> u / d)
+    if (this.ptyScrollMode) {
+      if (this.focus !== "pty" || !this.getActivePty()) {
+        this.ptyScrollMode = false;
+      } else if (
+        ev.kind === "mouse" &&
+        ev.button === 0 &&
+        !ev.release &&
+        ev.y === this.getLayout().rows
+      ) {
+        this.exitPtyScrollMode(true);
+        return;
+      } else {
+        const sres = resolveScrollModeEvent(ev);
+        if (sres.kind === "scroll") {
+          const step =
+            sres.unit === "page"
+              ? Math.max(6, this.getLayout().ptyRows - 2)
+              : 6;
+          this.scrollActivePty(sres.direction * step);
+          this.scheduleRender();
+          return;
+        }
+        if (sres.kind === "exit") {
+          this.exitPtyScrollMode(sres.jumpBottom);
+          return;
+        }
+        if (sres.kind === "ignore") {
+          return;
+        }
+        // sres.kind === "delegate" -> exit scroll mode and process global/mouse event
+        this.ptyScrollMode = false;
+      }
+    }
+
     // 1. Global hotkeys work regardless of focus
     if (ev.kind === "global") {
       switch (ev.action) {
-        case "quit":
-          this.quit();
+        case "leader-prefix":
+          this.enterLeader();
           return;
         case "nav-left":
           this.navigateLeft();
@@ -605,12 +789,6 @@ export class CommandCenterApp {
             this.scheduleRender();
           }
           return;
-        case "resize-shrink":
-          this.resizeSidebarBy(-4);
-          return;
-        case "resize-grow":
-          this.resizeSidebarBy(4);
-          return;
         case "quick-prev":
           if (this.focus === "new-session") this.moveNewSessionSelection(-1);
           else if (this.focus === "help") this.scrollHelpBy(-1);
@@ -621,23 +799,12 @@ export class CommandCenterApp {
           else if (this.focus === "help") this.scrollHelpBy(1);
           else this.quickSwitchSession(1);
           return;
-        case "scroll-up":
-          if (this.focus === "help") this.scrollHelpBy(-6);
-          else this.scrollActivePty(6);
-          return;
-        case "scroll-down":
-          if (this.focus === "help") this.scrollHelpBy(6);
-          else this.scrollActivePty(-6);
-          return;
         case "new-session":
           if (this.focus === "new-session") {
             this.closeNewSessionModal();
           } else {
             this.openNewSessionModal();
           }
-          return;
-        case "toggle-help":
-          this.toggleHelpModal();
           return;
       }
     }
@@ -691,6 +858,7 @@ export class CommandCenterApp {
   }
 
   private enterSidebarFocus(): void {
+    this.ptyScrollMode = false;
     if (this.activeSessionId) {
       this.markSessionRead(this.activeSessionId, false);
     }
@@ -1061,12 +1229,6 @@ export class CommandCenterApp {
         case "down":
           this.moveSelection(1);
           return;
-        case "shift-up":
-          this.moveSelectedProject(-1);
-          return;
-        case "shift-down":
-          this.moveSelectedProject(1);
-          return;
         case "pgup":
           this.moveSelection(-Math.max(1, this.getLayout().sidebarBodyRows - 2));
           return;
@@ -1111,9 +1273,6 @@ export class CommandCenterApp {
             this.enterPtyFocus();
           }
           return;
-        case "delete":
-          this.archiveOrRestoreSelectedSession();
-          return;
         case "tab":
           this.navigateRight();
           return;
@@ -1129,6 +1288,12 @@ export class CommandCenterApp {
       this.moveSelection(1);
     } else if (ch === "k") {
       this.moveSelection(-1);
+    } else if (ch === "\x15" || ch === "\x1b[117;5u") {
+      const half = Math.max(1, Math.floor(this.getLayout().sidebarBodyRows / 2));
+      this.moveSelection(-half);
+    } else if (ch === "\x04" || ch === "\x1b[100;5u") {
+      const half = Math.max(1, Math.floor(this.getLayout().sidebarBodyRows / 2));
+      this.moveSelection(half);
     } else if (ch === "/") {
       this.focus = "filter";
       this.scheduleRender();
@@ -1163,6 +1328,8 @@ export class CommandCenterApp {
       this.toggleStarSelectedSession();
     } else if (ch === "S") {
       this.toggleStarredOnlyView();
+    } else if (ch === "Z") {
+      this.archiveOrRestoreSelectedSession();
     } else if (ch === "u") {
       if (this.showArchived) {
         this.archiveOrRestoreSelectedSession();
@@ -1172,26 +1339,22 @@ export class CommandCenterApp {
     } else if (ch === "h" || ch === "H") {
       this.toggleArchivedView();
     } else if (ch === "K") {
-      if (this.groupMode === "grouped") {
-        this.moveSelectedProject(-1);
-      } else {
-        this.stopSelectedPty();
-      }
-    } else if (ch === "J") {
-      this.moveSelectedProject(1);
-    } else if (ch === "{") {
       this.moveSelectedProject(-1);
-    } else if (ch === "}") {
+    } else if (ch === "J") {
       this.moveSelectedProject(1);
     } else if (ch === "x") {
       this.stopSelectedPty();
-    } else if (ch === "[" || ch === "<") {
+    } else if (ch === "-") {
       this.resizeSidebarBy(-4);
-    } else if (ch === "]" || ch === ">") {
+    } else if (ch === "=" || ch === "+") {
       this.resizeSidebarBy(4);
-    } else if (ch === "=" || ch === "0") {
-      this.setSidebarWidth(DEFAULT_SIDEBAR_WIDTH, true);
-      this.flashStatus(`Sidebar width reset: ${this.opts.sidebarWidth} cols`);
+    } else if (ch === "0") {
+      if (this.isFullscreenActive()) {
+        this.flashStatus("Switch to Split mode (Ctrl+F) to resize sidebar");
+      } else {
+        this.setSidebarWidth(DEFAULT_SIDEBAR_WIDTH, true);
+        this.flashStatus(`Sidebar width reset: ${this.opts.sidebarWidth} cols`);
+      }
     } else if (ch === "?") {
       this.openHelpModal();
     }
@@ -1245,6 +1408,7 @@ export class CommandCenterApp {
   }
 
   private openHelpModal(): void {
+    this.ptyScrollMode = false;
     this.helpReturnFocus =
       this.focus === "pty" && this.getActivePty()
         ? "pty"
@@ -1336,6 +1500,10 @@ export class CommandCenterApp {
       this.scrollHelpBy(-1);
     } else if (ch === "j") {
       this.scrollHelpBy(1);
+    } else if (ch === "\x15" || ch === "\x1b[117;5u") {
+      this.scrollHelpBy(-Math.max(1, Math.floor(page / 2)));
+    } else if (ch === "\x04" || ch === "\x1b[100;5u") {
+      this.scrollHelpBy(Math.max(1, Math.floor(page / 2)));
     } else if (ch === "g") {
       this.scrollHelpBy(-10000);
     } else if (ch === "G") {
@@ -1348,6 +1516,7 @@ export class CommandCenterApp {
   }
 
   private openNewSessionModal(): void {
+    this.ptyScrollMode = false;
     this.newSessionReturnFocus =
       this.focus === "pty" && this.getActivePty()
         ? "pty"
@@ -1685,6 +1854,7 @@ export class CommandCenterApp {
   }
 
   private navigateLeft(): void {
+    this.ptyScrollMode = false;
     if (this.focus === "new-session" || this.focus === "help") {
       if (!this.isFullscreenActive() && this.layoutMode === "pty-only") {
         this.layoutMode = "split";
@@ -1936,7 +2106,7 @@ export class CommandCenterApp {
 
   private resizeSidebarBy(delta: number): void {
     if (this.isFullscreenActive()) {
-      this.flashStatus("Switch to Split mode (Ctrl+\\ or F3) to resize sidebar");
+      this.flashStatus("Switch to Split mode (Ctrl+F) to resize sidebar");
       return;
     }
     if (this.layoutMode === "pty-only") {
@@ -2284,7 +2454,7 @@ export class CommandCenterApp {
       const cnt = this.getArchivedCount();
       this.flashStatus(
         cnt > 0
-          ? `Hidden sessions (${cnt}) — Del/u restore · Enter open · h/Esc back`
+          ? `Hidden sessions (${cnt}) — Z/u restore · Enter open · h/Esc back`
           : "No hidden sessions (press h or Esc to return)"
       );
     } else {
@@ -2579,6 +2749,12 @@ export class CommandCenterApp {
   private flashStatus(msg: string): void {
     this.statusMessage = msg;
     if (this.statusClearTimer) clearTimeout(this.statusClearTimer);
+    if (this.leaderTimer) {
+      clearTimeout(this.leaderTimer);
+      this.leaderTimer = null;
+    }
+    this.leaderActive = false;
+    this.ptyScrollMode = false;
     this.statusClearTimer = setTimeout(() => {
       this.statusMessage = "";
       this.scheduleRender();
@@ -2620,6 +2796,8 @@ export class CommandCenterApp {
         newSessionCursor: this.newSessionCursor,
         newSessionStatusHint: this.newSessionStatusHint,
         helpScrollTop: this.helpScrollTop,
+        leaderActive: this.leaderActive,
+        ptyScrollMode: this.ptyScrollMode,
       });
     }, 16);
   }
@@ -2649,6 +2827,12 @@ export class CommandCenterApp {
     if (this.pollTimer) clearInterval(this.pollTimer);
     if (this.spinnerTimer) clearInterval(this.spinnerTimer);
     if (this.statusClearTimer) clearTimeout(this.statusClearTimer);
+    if (this.leaderTimer) {
+      clearTimeout(this.leaderTimer);
+      this.leaderTimer = null;
+    }
+    this.leaderActive = false;
+    this.ptyScrollMode = false;
     if (this.stateSaveTimer) {
       clearTimeout(this.stateSaveTimer);
       this.stateSaveTimer = null;

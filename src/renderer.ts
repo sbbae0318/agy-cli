@@ -349,6 +349,10 @@ export interface RenderState {
   newSessionStatusHint: string;
   /** Scroll offset for interactive Help overlay */
   helpScrollTop?: number;
+  /** True while waiting for the follow-up key after Ctrl+X leader prefix */
+  leaderActive?: boolean;
+  /** True while PTY scroll-repeat mode (Ctrl+X -> u/d) is active */
+  ptyScrollMode?: boolean;
 }
 
 const SPINNER = ["◐", "◓", "◑", "◒"];
@@ -820,15 +824,15 @@ function buildRightWelcomeLines(state: RenderState): string[] {
   }
 
   card.push(`${FG_GREEN}Enter${RST} / ${FG_GREEN}Tab${RST}    Attach & focus live agy session`);
-  card.push(`${FG_CYAN}Ctrl+G / F2${RST}    Toggle focus between AGY CC ↔ Session (${FG_CYAN}Ctrl+Space${RST})`);
-  card.push(`${FG_CYAN}Alt+↑ / Alt+↓${RST}  Quick-switch prev/next session from anywhere`);
-  card.push(`${FG_CYAN}Alt+N${RST} / ${FG_CYAN}n${RST}      New session in any project or directory`);
-  card.push(`${FG_CYAN}g${RST} / ${FG_CYAN}Shift+↑↓${RST}   Group by project (fixed order; ${FG_CYAN}K/J${RST} or ${FG_CYAN}Shift+↑↓${RST} reorders)`);
+  card.push(`${FG_CYAN}Ctrl+G${RST}         Toggle focus between AGY CC ↔ Session (${FG_CYAN}Alt+←→${RST})`);
+  card.push(`${FG_CYAN}Ctrl+P / N${RST}     Quick-switch prev/next session (${FG_CYAN}Alt+↑↓${RST})`);
+  card.push(`${FG_CYAN}Ctrl+T${RST} / ${FG_CYAN}n${RST}     New session in any project or directory`);
+  card.push(`${FG_CYAN}g${RST} / ${FG_CYAN}K J${RST}        Group by project (fixed order; ${FG_CYAN}K/J${RST} reorders)`);
   card.push(`${FG_GOLD}s${RST} / ${FG_GOLD}S${RST}          Star/important session (pins to top) · Filter starred only`);
-  card.push(`${FG_CYAN}Del${RST} / ${FG_CYAN}u${RST} / ${FG_CYAN}h${RST}     Hide/Archive session · Undo · View hidden`);
-  card.push(`${FG_CYAN}Ctrl+\\ / F3 / f${RST} Swap Full Screen Mode ↔ Split Screen Mode`);
-  card.push(`${FG_CYAN}[ ] / Alt+- =${RST}   Resize sidebar in Split mode (or drag │ divider)`);
-  card.push(`${FG_MAGENTA}?${RST} / ${FG_CYAN}F1${RST}         Help — status icons & all keybindings`);
+  card.push(`${FG_CYAN}Z${RST} / ${FG_CYAN}u${RST} / ${FG_CYAN}h${RST}      Hide/Archive session (${FG_CYAN}Shift+z${RST}) · Undo · View hidden`);
+  card.push(`${FG_CYAN}Ctrl+F${RST} / ${FG_CYAN}f${RST}     Swap Full Screen Mode ↔ Split Screen Mode`);
+  card.push(`${FG_CYAN}- = 0${RST}          Resize/reset sidebar in Split mode (or drag │ divider)`);
+  card.push(`${FG_MAGENTA}?${RST} / ${FG_CYAN}Ctrl+X h${RST}   Help — status icons & all keybindings (${FG_CYAN}Ctrl+X${RST} leader)`);
 
   const startY = Math.max(1, Math.floor((h - card.length) / 2));
   const padX = Math.max(2, Math.min(6, Math.floor((w - 58) / 2)));
@@ -1098,28 +1102,29 @@ const HELP_ENTRIES: HelpEntry[] = [
   { kind: "icon", glyph: "REP/RD", color: FG_MUTED, desc: "Last agent reply age / last time you viewed session" },
   { kind: "blank" },
   { kind: "section", title: "GLOBAL KEYBINDINGS (ANYWHERE)" },
-  { kind: "key", keys: "F1 / Alt+?", desc: "Toggle this Help overlay" },
-  { kind: "key", keys: "Ctrl+G / F2 / Ctrl+Space", desc: "Toggle focus: Sidebar ↔ Session PTY (Ctrl+Tab, Alt+←→)" },
-  { kind: "key", keys: "Alt+↑ / Alt+↓", desc: "Quick-switch previous / next session" },
-  { kind: "key", keys: "Alt+N", desc: "New session launcher (any project or directory)" },
-  { kind: "key", keys: "Ctrl+\\ / F3", desc: "Swap Full Screen Mode (CC ↔ Session) ↔ Split Screen Mode" },
-  { kind: "key", keys: "Alt+- / Alt+=", desc: "Shrink / widen sidebar in Split mode (or drag │ divider)" },
-  { kind: "key", keys: "Shift+PgUp / PgDn", desc: "Scroll active PTY scrollback history" },
-  { kind: "key", keys: "Alt+Q", desc: "Detach cleanly (sessions keep running in daemon)" },
+  { kind: "key", keys: "Ctrl+G", desc: "Toggle focus: Sidebar ↔ Session PTY (Alt+←→ also works)" },
+  { kind: "key", keys: "Ctrl+F", desc: "Swap Full Screen Mode (CC ↔ Session) ↔ Split Screen Mode" },
+  { kind: "key", keys: "Ctrl+P / Ctrl+N", desc: "Quick-switch previous / next session (Alt+↑↓ also works)" },
+  { kind: "key", keys: "Ctrl+T", desc: "New session launcher (any project or directory)" },
+  { kind: "key", keys: "Ctrl+X → h / ?", desc: "Toggle this Help overlay" },
+  { kind: "key", keys: "Ctrl+X → u / d", desc: "Scroll active PTY (u/d/↑↓/PgUp/PgDn repeat; 0/Esc done)" },
+  { kind: "key", keys: "Ctrl+X → - / = / 0", desc: "Shrink / widen / reset sidebar in Split mode (or drag │)" },
+  { kind: "key", keys: "Ctrl+X → q", desc: "Detach cleanly (sessions keep running in daemon)" },
+  { kind: "key", keys: "Ctrl+X → g / ^X", desc: "Pass literal Ctrl+G or Ctrl+X through to active agy PTY" },
   { kind: "blank" },
   { kind: "section", title: "SIDEBAR KEYBINDINGS" },
-  { kind: "key", keys: "↑↓ / k j / PgUp PgDn", desc: "Move selection (Home / End to jump)" },
+  { kind: "key", keys: "↑↓ / k j / Ctrl+U D", desc: "Move selection / half-page scroll (PgUp/PgDn, Home/End)" },
   { kind: "key", keys: "Enter / Tab / →", desc: "Open & focus session (or expand/collapse group)" },
   { kind: "key", keys: "/", desc: "Filter by project, title, path, or ID (Esc clear)" },
   { kind: "key", keys: "g", desc: "Toggle Flat aligned ↔ Grouped by project" },
   { kind: "key", keys: "f", desc: "Swap Full Screen Mode ↔ Split Screen Mode" },
-  { kind: "key", keys: "Shift+↑↓ / K J / { }", desc: "Move project group up / down (Grouped mode)" },
+  { kind: "key", keys: "K / J", desc: "Move project group up / down (Grouped mode)" },
   { kind: "key", keys: "n", desc: "Start new session (Tab complete/drill, Ctrl+W up)" },
   { kind: "key", keys: "s / S", desc: "Star/unstar important session (pins to top) / Starred view" },
-  { kind: "key", keys: "Delete", desc: "Hide/archive session (in Hidden view: restore)" },
+  { kind: "key", keys: "Z (Shift+z)", desc: "Hide/archive session (in Hidden view: restore)" },
   { kind: "key", keys: "u / h", desc: "Undo last hide / Toggle Hidden sessions ([HID])" },
   { kind: "key", keys: "x", desc: "Stop running PTY for selected session (keeps history)" },
-  { kind: "key", keys: "[ ] / = 0", desc: "Shrink / widen sidebar / reset to default width" },
+  { kind: "key", keys: "- / = / 0", desc: "Shrink / widen / reset sidebar width (Split mode)" },
   { kind: "key", keys: "a / r", desc: "Toggle all (incl. subagents) / Refresh catalog" },
   { kind: "key", keys: "?", desc: "Toggle this Help overlay" },
   { kind: "key", keys: "q", desc: "Detach from daemon (use 'agy-cc --kill' to stop all)" },
@@ -1218,8 +1223,8 @@ function buildHelpModal(state: RenderState): string[] {
   if (h > 0) {
     const hint =
       maxScroll > 0
-        ? "↑↓/jk Scroll · PgUp/PgDn Page · ? / F1 / Esc / q Close"
-        : "Press ? / F1 / Esc / q to close";
+        ? "↑↓/jk Scroll · ^U/^D/PgUp/PgDn Page · ? / Esc / q Close"
+        : "Press ? / Esc / q to close";
     lines[h - 1] = `${BG_MODAL}${pad}${FG_MUTED}${padRightDisplay(hint, innerW)}${pad}${RST}`;
   }
 
@@ -1342,8 +1347,35 @@ function buildFooterLine(state: RenderState): string {
   const { layout, focus, activePty, statusMessage } = state;
   const w = layout.cols;
 
+  // Live Ctrl+X leader guide bar takes priority so mobile/desktop users always see available keys
+  if (state.leaderActive) {
+    const guide =
+      w >= 92
+        ? " ^X: h/? Help | u/d Scroll | f Full | n New | p/j Sw | -/=/0 Width | q Detach | g →agy ^G | Esc"
+        : w >= 56
+          ? " ^X: h/? Help | u/d Scr | f Full | n New | -=0 W | q Quit | g ^G"
+          : " ^X: h? u/d f n p/j -=0 q g";
+    return `${BG_FOOTER}${BOLD}${FG_YELLOW}${padRightDisplay(guide, w)}${RST}`;
+  }
+
   const activeRec = state.items.find((i) => i.session?.id === state.activeSessionId)?.session;
   const ctxBadge = formatFooterCtx(activePty);
+
+  // Active PTY scroll-repeat mode bar (entered via Ctrl+X -> u/d)
+  if (state.ptyScrollMode && focus === "pty") {
+    const off = activePty?.scrollOffset ?? 0;
+    const scrollHint =
+      w >= 72
+        ? ` SCROLL (+${off}): u/d/↑↓ Scroll | PgUp/PgDn Page | 0/Esc/Enter/q Bottom`
+        : ` SCROLL +${off}: u/d/↑↓ · Esc Done`;
+    if (ctxBadge && w >= displayWidth(ctxBadge.plain) + 18) {
+      const ctxW = displayWidth(ctxBadge.plain);
+      const rightW = ctxW + 2;
+      const leftStr = padRightDisplay(scrollHint, Math.max(0, w - rightW));
+      return `${BG_FOOTER}${BOLD}${FG_YELLOW}${leftStr}${RST}${BG_FOOTER} ${ctxBadge.ansi} ${RST}`;
+    }
+    return `${BG_FOOTER}${BOLD}${FG_YELLOW}${padRightDisplay(scrollHint, w)}${RST}`;
+  }
   const permsBadge = state.skipPermissions ? "[skip-perms] " : "";
   const fullBadge = layout.isFullscreen ? "[FULL] " : "";
   const modeTag = state.showArchived
@@ -1397,25 +1429,25 @@ function buildFooterLine(state: RenderState): string {
   } else if (focus === "pty") {
     const scrollTag =
       activePty && activePty.scrollOffset > 0
-        ? ` [SCROLL +${activePty.scrollOffset} | Shift+PgDn]`
+        ? ` [SCROLL +${activePty.scrollOffset} | ^X u/d]`
         : "";
-    left = ` Ctrl+G / F2 CC | Alt+↑↓ Switch | Alt+N New | Ctrl+\\ / F3 Full | F1 Help${scrollTag}`;
+    left = ` Ctrl+G CC | Ctrl+P/N Switch | Ctrl+T New | Ctrl+F Full | Ctrl+X More${scrollTag}`;
   } else if (focus === "filter") {
     left = " Type to filter sessions | Enter Confirm | Esc Clear";
   } else if (focus === "new-session") {
     left = " Type filter or any path (/... ~/... ./...) | Tab Complete | Enter Start | Esc Cancel";
   } else if (focus === "help") {
-    left = " HELP | ↑↓/jk Scroll | PgUp/PgDn Page | ? / F1 / Esc / q Close";
+    left = " HELP | ↑↓/jk Scroll | ^U/^D/PgUp/PgDn Page | ? / Esc / q Close";
   } else if (state.showArchived) {
-    left = " HIDDEN VIEW | ↑↓ Move | Enter Open | Del/u Restore | / Filter | h/Esc Back | ? Help";
+    left = " HIDDEN VIEW | ↑↓ Move | Enter Open | Z/u Restore | / Filter | h/Esc Back | ? Help";
   } else if (state.showStarredOnly) {
     left = " ★ STARRED | ↑↓ Move | Enter Open | s Unstar | g Group | f Full | S/Esc Back | ? Help";
   } else if (state.groupMode === "grouped") {
-    left = " ↑↓ Move | Enter Open | s Star | Shift+↑↓ Reorder | g Flat | f Full | n New | ? Help";
+    left = " ↑↓ Move | Enter Open | s Star | K/J Reorder | g Flat | f Full | n New | ? Help";
   } else {
     const starTag = (state.starredCount ?? 0) > 0 ? `S ★(${state.starredCount})` : "S ★";
     const hidTag = state.archivedCount > 0 ? `h Hid(${state.archivedCount})` : "h Hid";
-    left = ` ↑↓ Move | Enter Open | s Star | ${starTag} | ${hidTag} | / Filter | g Group | f Full | ? Help`;
+    left = ` ↑↓ Move | Enter Open | s Star | ${starTag} | Z Hide | ${hidTag} | / Filter | g Group | f Full | ? Help`;
   }
 
   const maxRightW = Math.max(0, Math.floor(w * 0.45));

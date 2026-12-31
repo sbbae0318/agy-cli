@@ -81,7 +81,7 @@ done
       }
       expect(box.c1Frame!.lines.join("\n")).toContain("GOT:before-detach");
 
-      // 2. Client 1 detaches (simulating q / Alt+Q) -> daemon & live PTY MUST stay alive!
+      // 2. Client 1 detaches (simulating q / Ctrl+X q) -> daemon & live PTY MUST stay alive!
       c1.detach();
       await sleep(120);
 
@@ -143,6 +143,12 @@ done
       expect(html).toContain("width: 100vw");
       expect(html).toContain("orientation: portrait");
       expect(html).toContain("Status Icons");
+      expect(html).toContain("Ctrl+F / f");
+      expect(html).toContain("Ctrl+X → h / ?");
+      expect(html).toContain("Z · u · h · x");
+      expect(html).not.toContain('e.key === "F1"');
+      expect(html).not.toContain('e.key === "F3"');
+      expect(html).not.toContain("Delete · u");
       const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
       expect(scriptMatch).not.toBeNull();
       expect(() => new Function(scriptMatch![1]!)).not.toThrow();

@@ -1,6 +1,7 @@
 /**
- * Raw stdin tokenizer for global Command Center hotkeys, sidebar navigation keys,
- * SGR mouse events, and lossless UTF-8/CSI passthrough to embedded `agy` PTYs.
+ * Raw stdin tokenizer for mobile/Termux-friendly global Command Center hotkeys,
+ * Ctrl+X leader & scroll-mode resolvers, SGR mouse events, and lossless UTF-8/CSI
+ * passthrough to embedded `agy` PTYs.
  */
 
 export type GlobalAction =
@@ -10,13 +11,8 @@ export type GlobalAction =
   | "quick-next"
   | "toggle-fullscreen"
   | "toggle-focus"
-  | "resize-shrink"
-  | "resize-grow"
-  | "scroll-up"
-  | "scroll-down"
   | "new-session"
-  | "toggle-help"
-  | "quit";
+  | "leader-prefix";
 
 export type KeyEvent =
   | { kind: "global"; action: GlobalAction; raw: string }
@@ -28,9 +24,51 @@ export type KeyEvent =
       release: boolean;
       raw: string;
     }
-  | { kind: "special"; name: "up" | "down" | "shift-up" | "shift-down" | "left" | "right" | "enter" | "escape" | "backspace" | "delete" | "tab" | "pgup" | "pgdn" | "home" | "end"; raw: string }
+  | {
+      kind: "special";
+      name:
+        | "up"
+        | "down"
+        | "left"
+        | "right"
+        | "enter"
+        | "escape"
+        | "backspace"
+        | "delete"
+        | "tab"
+        | "pgup"
+        | "pgdn"
+        | "home"
+        | "end";
+      raw: string;
+    }
   | { kind: "paste"; text: string; raw: string }
   | { kind: "raw"; raw: string };
+
+export type LeaderAction =
+  | "toggle-help"
+  | "scroll-up"
+  | "scroll-down"
+  | "resize-shrink"
+  | "resize-grow"
+  | "resize-reset"
+  | "quit"
+  | "toggle-fullscreen"
+  | "new-session"
+  | "quick-prev"
+  | "quick-next";
+
+export type LeaderResult =
+  | { kind: "action"; action: LeaderAction }
+  | { kind: "passthrough"; data: "\x07" | "\x18" }
+  | { kind: "cancel"; silent: boolean }
+  | { kind: "delegate" };
+
+export type ScrollModeResult =
+  | { kind: "scroll"; unit: "lines" | "page"; direction: 1 | -1 }
+  | { kind: "exit"; jumpBottom: boolean }
+  | { kind: "delegate" }
+  | { kind: "ignore" };
 
 const SGR_MOUSE_RE = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/;
 const CSI_RE = /^\x1b\[[0-9;:?]*[ -/]*[@-~]/;
@@ -50,6 +88,145 @@ export function translateSgrMouse(
   const localX = Math.max(1, x - offsetX);
   const localY = Math.max(1, y - offsetY);
   return `\x1b[<${button};${localX};${localY}${release ? "m" : "M"}`;
+}
+
+/**
+ * Resolve the follow-up key pressed after `Ctrl+X` leader prefix.
+ */
+export function resolveLeaderEvent(ev: KeyEvent): LeaderResult {
+  if (ev.kind === "mouse") {
+    return { kind: "delegate" };
+  }
+  if (ev.kind === "global") {
+    if (ev.action === "leader-prefix") {
+      return { kind: "passthrough", data: "\x18" };
+    }
+    if (ev.action === "toggle-focus") {
+      return { kind: "passthrough", data: "\x07" };
+    }
+    return { kind: "delegate" };
+  }
+  if (ev.kind === "special") {
+    switch (ev.name) {
+      case "escape":
+        return { kind: "cancel", silent: true };
+      case "up":
+      case "pgup":
+        return { kind: "action", action: "scroll-up" };
+      case "down":
+      case "pgdn":
+        return { kind: "action", action: "scroll-down" };
+      default:
+        return { kind: "cancel", silent: false };
+    }
+  }
+  if (ev.kind === "raw") {
+    switch (ev.raw) {
+      case "?":
+      case "h":
+      case "H":
+        return { kind: "action", action: "toggle-help" };
+      case "u":
+      case "U":
+        return { kind: "action", action: "scroll-up" };
+      case "d":
+      case "D":
+        return { kind: "action", action: "scroll-down" };
+      case "-":
+        return { kind: "action", action: "resize-shrink" };
+      case "=":
+      case "+":
+        return { kind: "action", action: "resize-grow" };
+      case "0":
+        return { kind: "action", action: "resize-reset" };
+      case "q":
+      case "Q":
+        return { kind: "action", action: "quit" };
+      case "f":
+      case "F":
+        return { kind: "action", action: "toggle-fullscreen" };
+      case "n":
+      case "N":
+      case "c":
+      case "C":
+        return { kind: "action", action: "new-session" };
+      case "p":
+      case "P":
+      case "k":
+      case "K":
+        return { kind: "action", action: "quick-prev" };
+      case "j":
+      case "J":
+        return { kind: "action", action: "quick-next" };
+      case "g":
+      case "G":
+        return { kind: "passthrough", data: "\x07" };
+      case "\x03":
+        return { kind: "cancel", silent: true };
+      default:
+        return { kind: "cancel", silent: false };
+    }
+  }
+  return { kind: "cancel", silent: false };
+}
+
+/**
+ * Resolve a key pressed while PTY scroll-repeat mode (`Ctrl+X` -> `u`/`d`) is active.
+ */
+export function resolveScrollModeEvent(ev: KeyEvent): ScrollModeResult {
+  if (ev.kind === "mouse" || ev.kind === "global") {
+    return { kind: "delegate" };
+  }
+  if (ev.kind === "special") {
+    switch (ev.name) {
+      case "up":
+        return { kind: "scroll", unit: "lines", direction: 1 };
+      case "down":
+        return { kind: "scroll", unit: "lines", direction: -1 };
+      case "pgup":
+        return { kind: "scroll", unit: "page", direction: 1 };
+      case "pgdn":
+        return { kind: "scroll", unit: "page", direction: -1 };
+      case "end":
+      case "escape":
+      case "enter":
+        return { kind: "exit", jumpBottom: true };
+      default:
+        return { kind: "ignore" };
+    }
+  }
+  if (ev.kind === "raw") {
+    switch (ev.raw) {
+      case "u":
+      case "U":
+      case "k":
+      case "K":
+      case "\x15":
+      case "\x1b[117;5u":
+        return { kind: "scroll", unit: "lines", direction: 1 };
+      case "d":
+      case "D":
+      case "j":
+      case "J":
+      case "\x04":
+      case "\x1b[100;5u":
+        return { kind: "scroll", unit: "lines", direction: -1 };
+      case "b":
+      case "B":
+        return { kind: "scroll", unit: "page", direction: 1 };
+      case " ":
+        return { kind: "scroll", unit: "page", direction: -1 };
+      case "0":
+      case "G":
+      case "q":
+      case "Q":
+      case "\x03":
+        return { kind: "exit", jumpBottom: true };
+      default:
+        return { kind: "ignore" };
+    }
+  }
+  return { kind: "ignore" };
 }
 
 /**
@@ -91,6 +268,7 @@ export function parseInputChunk(chunk: string): KeyEvent[] {
     }
 
     // 3. Alt+Arrow double-ESC forms (\x1b\x1b[D, \x1b\x1b[C, \x1b\x1b[A, \x1b\x1b[B)
+    //    Supported directly by Termux Extra Keys (ALT + arrows)
     if (rest.startsWith("\x1b\x1b[") && rest.length >= 4) {
       const dir = rest[3];
       if (dir === "D") {
@@ -139,44 +317,15 @@ export function parseInputChunk(chunk: string): KeyEvent[] {
         else if (ch === "D") events.push({ kind: "special", name: "left", raw: seq });
         else if (ch === "H") events.push({ kind: "special", name: "home", raw: seq });
         else if (ch === "F") events.push({ kind: "special", name: "end", raw: seq });
-        else if (ch === "P") events.push({ kind: "global", action: "toggle-help", raw: seq }); // F1
-        else if (ch === "Q") events.push({ kind: "global", action: "toggle-focus", raw: seq }); // F2
-        else if (ch === "R") events.push({ kind: "global", action: "toggle-fullscreen", raw: seq }); // F3
         else events.push({ kind: "raw", raw: seq });
         i += seq.length;
         continue;
       }
     }
 
-    // 6. Alt + single key (\x1b + char)
+    // 6. Alt + single key (\x1b + char) -> lossless raw passthrough (e.g. Alt+Backspace in path input, agy Alt chords)
     if (rest[0] === "\x1b" && rest.length >= 2 && rest[1] !== "\x1b" && rest[1] !== "[") {
-      const second = rest[1]!;
       const seq = rest.slice(0, 2);
-      if (second === "q" || second === "Q") {
-        events.push({ kind: "global", action: "quit", raw: seq });
-        i += 2;
-        continue;
-      }
-      if (second === "n" || second === "N") {
-        events.push({ kind: "global", action: "new-session", raw: seq });
-        i += 2;
-        continue;
-      }
-      if (second === "-") {
-        events.push({ kind: "global", action: "resize-shrink", raw: seq });
-        i += 2;
-        continue;
-      }
-      if (second === "=" || second === "+") {
-        events.push({ kind: "global", action: "resize-grow", raw: seq });
-        i += 2;
-        continue;
-      }
-      if (second === "?") {
-        events.push({ kind: "global", action: "toggle-help", raw: seq });
-        i += 2;
-        continue;
-      }
       events.push({ kind: "raw", raw: seq });
       i += 2;
       continue;
@@ -187,12 +336,24 @@ export function parseInputChunk(chunk: string): KeyEvent[] {
     const ch = String.fromCodePoint(cp);
     i += ch.length;
 
-    if (ch === "\x1c") {
-      // Ctrl+\ -> swap between Full Screen Mode and Split Screen Mode
-      events.push({ kind: "global", action: "toggle-fullscreen", raw: ch });
-    } else if (ch === "\x07" || ch === "\x00") {
-      // Ctrl+G or Ctrl+Space -> effortless CC Sidebar ↔ Session PTY focus toggle
+    if (ch === "\x07") {
+      // Ctrl+G -> effortless CC Sidebar ↔ Session PTY focus toggle
       events.push({ kind: "global", action: "toggle-focus", raw: ch });
+    } else if (ch === "\x06") {
+      // Ctrl+F -> swap between Full Screen Mode and Split Screen Mode
+      events.push({ kind: "global", action: "toggle-fullscreen", raw: ch });
+    } else if (ch === "\x10") {
+      // Ctrl+P -> quick-switch previous session
+      events.push({ kind: "global", action: "quick-prev", raw: ch });
+    } else if (ch === "\x0e") {
+      // Ctrl+N -> quick-switch next session
+      events.push({ kind: "global", action: "quick-next", raw: ch });
+    } else if (ch === "\x14") {
+      // Ctrl+T -> open New Session launcher
+      events.push({ kind: "global", action: "new-session", raw: ch });
+    } else if (ch === "\x18") {
+      // Ctrl+X -> leader prefix for secondary global actions (Help, Scroll, Width, Detach, passthrough)
+      events.push({ kind: "global", action: "leader-prefix", raw: ch });
     } else if (ch === "\r" || ch === "\n") {
       events.push({ kind: "special", name: "enter", raw: ch });
     } else if (ch === "\x1b") {
@@ -210,7 +371,7 @@ export function parseInputChunk(chunk: string): KeyEvent[] {
 }
 
 function mapCsiSequence(seq: string): KeyEvent {
-  // Alt+Arrows: \x1b[1;3D, \x1b[3D (rxvt/some terms)
+  // Alt+Arrows: \x1b[1;3D, \x1b[3D (Termux Extra Keys ALT + arrows)
   if (seq === "\x1b[1;3D" || seq === "\x1b[3D") {
     return { kind: "global", action: "nav-left", raw: seq };
   }
@@ -224,54 +385,24 @@ function mapCsiSequence(seq: string): KeyEvent {
     return { kind: "global", action: "quick-next", raw: seq };
   }
 
-  // Shift+Alt+Left/Right or Ctrl+Alt+Left/Right to resize sidebar from anywhere
-  if (seq === "\x1b[1;4D" || seq === "\x1b[1;7D") {
-    return { kind: "global", action: "resize-shrink", raw: seq };
+  // Kitty keyboard protocol CSI-u equivalents for our 6 global Ctrl+<letter> chords
+  if (seq === "\x1b[103;5u") {
+    return { kind: "global", action: "toggle-focus", raw: seq }; // Ctrl+G
   }
-  if (seq === "\x1b[1;4C" || seq === "\x1b[1;7C") {
-    return { kind: "global", action: "resize-grow", raw: seq };
+  if (seq === "\x1b[102;5u") {
+    return { kind: "global", action: "toggle-fullscreen", raw: seq }; // Ctrl+F
   }
-
-  // Help toggle variants: F1 (\x1b[11~ / \x1b[1;1P / Kitty \x1b[57364u) and Kitty Alt+? (\x1b[63;3u)
-  if (
-    seq === "\x1b[11~" ||
-    seq === "\x1b[1;1P" ||
-    seq === "\x1b[57364u" ||
-    seq === "\x1b[63;3u"
-  ) {
-    return { kind: "global", action: "toggle-help", raw: seq };
+  if (seq === "\x1b[112;5u") {
+    return { kind: "global", action: "quick-prev", raw: seq }; // Ctrl+P
   }
-
-  // Full Screen Mode <-> Split Screen Mode toggle: F3 (\x1b[13~ / \x1b[1;1R / Kitty \x1b[57366u)
-  if (seq === "\x1b[13~" || seq === "\x1b[1;1R" || seq === "\x1b[57366u") {
-    return { kind: "global", action: "toggle-fullscreen", raw: seq };
+  if (seq === "\x1b[110;5u") {
+    return { kind: "global", action: "quick-next", raw: seq }; // Ctrl+N
   }
-
-  // Easy CC ↔ Session focus toggle variants: F2 (\x1b[12~ / \x1b[1;1Q), Ctrl+Tab, Kitty Ctrl+Space
-  if (
-    seq === "\x1b[12~" ||
-    seq === "\x1b[1;1Q" ||
-    seq === "\x1b[27;5;9~" ||
-    seq === "\x1b[9;5u" ||
-    seq === "\x1b[32;5u"
-  ) {
-    return { kind: "global", action: "toggle-focus", raw: seq };
+  if (seq === "\x1b[116;5u") {
+    return { kind: "global", action: "new-session", raw: seq }; // Ctrl+T
   }
-
-  // Shift+PageUp / Shift+PageDown for right-pane scrollback
-  if (seq === "\x1b[5;2~") {
-    return { kind: "global", action: "scroll-up", raw: seq };
-  }
-  if (seq === "\x1b[6;2~") {
-    return { kind: "global", action: "scroll-down", raw: seq };
-  }
-
-  // Shift+Up / Shift+Down for manual project group reordering in Grouped sidebar mode
-  if (seq === "\x1b[1;2A" || seq === "\x1b[2A") {
-    return { kind: "special", name: "shift-up", raw: seq };
-  }
-  if (seq === "\x1b[1;2B" || seq === "\x1b[2B") {
-    return { kind: "special", name: "shift-down", raw: seq };
+  if (seq === "\x1b[120;5u") {
+    return { kind: "global", action: "leader-prefix", raw: seq }; // Ctrl+X
   }
 
   // Standard navigation keys
@@ -289,14 +420,6 @@ function mapCsiSequence(seq: string): KeyEvent {
   }
   if (seq === "\x1b[3~") {
     return { kind: "special", name: "delete", raw: seq };
-  }
-
-  // Kitty keyboard protocol Alt+Q (\x1b[113;3u) and Alt+N (\x1b[110;3u)
-  if (seq === "\x1b[113;3u") {
-    return { kind: "global", action: "quit", raw: seq };
-  }
-  if (seq === "\x1b[110;3u") {
-    return { kind: "global", action: "new-session", raw: seq };
   }
 
   return { kind: "raw", raw: seq };
